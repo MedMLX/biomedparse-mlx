@@ -218,11 +218,15 @@ class BoltzFormer(nn.Module):
             opened fully, as upstream does.
         """
         embedding = self.mask_embed(self.decoder_norm(output))
+        if embedding.dtype != mx.float32:
+            embedding = embedding.astype(mx.float32)
         batch, height, width, channels = mask_features.shape
         rows = batch * prompts
         flattened = mx.transpose(
             mx.reshape(mask_features, (batch, height * width, channels)), (0, 2, 1)
         )
+        if flattened.dtype != mx.float32:
+            flattened = flattened.astype(mx.float32)
         # Broadcast each image's features over its prompts; the per-row matrix
         # product keeps the (queries, hidden) x (hidden, h*w) shape of one pair.
         masks = mx.reshape(

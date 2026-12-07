@@ -11,7 +11,14 @@ import mlx.nn as nn
 from biomedparse_mlx.backbone import FocalNet
 from biomedparse_mlx.decoder import BoltzFormer
 from biomedparse_mlx.mlx_types import evaluate, flatten_parameters
-from biomedparse_mlx.ontology import AttentionReplay, ModelConfig, PromptFeatures, SlicePrediction
+from biomedparse_mlx.ontology import (
+    AttentionReplay,
+    ModelConfig,
+    Precision,
+    PromptFeatures,
+    SlicePrediction,
+    parse_precision,
+)
 from biomedparse_mlx.pixel_decoder import PixelDecoder
 
 
@@ -42,11 +49,22 @@ class MaskFormerHead(nn.Module):
 class BioMedParse(nn.Module):
     """FocalNet backbone, pixel decoder and BoltzFormer for three-channel images."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    precision: Precision
+
+    def __init__(self, config: ModelConfig, *, precision: Precision = "source-fp32") -> None:
         """Build the image backbone and segmentation head for the configuration."""
         from medmlx_core.runtime import import_mlx
 
+        from biomedparse_mlx.precision import (
+            apply_precision_policy,
+            check_matmul_precision,
+            request_precision,
+        )
+
+        parsed = parse_precision(precision)
+        request_precision(parsed)
         import_mlx()
+        check_matmul_precision(parsed)
         super().__init__()
         self.backbone = FocalNet(config)
         self.sem_seg_head = MaskFormerHead(config)
@@ -55,6 +73,9 @@ class BioMedParse(nn.Module):
         self.pixel_mean = mx.full((1, 1, 1, 3), sum(config.pixel_mean) / 3)
         self.pixel_std = mx.full((1, 1, 1, 3), sum(config.pixel_std) / 3)
         self._config = config
+        self.precision = parsed
+        if parsed != "source-fp32":
+            apply_precision_policy(self, parsed)
 
     def __call__(
         self,
@@ -105,7 +126,11 @@ class BioMedParse(nn.Module):
             raise ValueError("BioMedParse expects float32 NHWC neighboring-slice images")
         if images.shape[1:3] != (config.image_size, config.image_size):
             raise ValueError(f"BioMedParse requires {config.image_size} square images")
-        features = self.backbone((images - self.pixel_mean) / self.pixel_std)
+        from biomedparse_mlx.precision import cast_visual_input
+
+        features = self.backbone(
+            cast_visual_input((images - self.pixel_mean) / self.pixel_std, self.precision)
+        )
         masks, scales = self.sem_seg_head.pixel_decoder(features)
         evaluate(masks, scales)
         return EncodedImages(self, masks, scales)
@@ -230,9 +255,9 @@ class BioMedParse(nn.Module):
         )
 
 
-def build_model(config: ModelConfig) -> BioMedParse:
+def build_model(config: ModelConfig, *, precision: Precision = "source-fp32") -> BioMedParse:
     """Initialize a model without loading a checkpoint, after Metal admission."""
-    return BioMedParse(config)
+    return BioMedParse(config, precision=precision)
 
 
 def require_finite_prediction(prediction: SlicePrediction) -> None:
@@ -247,7 +272,9 @@ def require_finite_prediction(prediction: SlicePrediction) -> None:
         raise ValueError("BioMedParse returned non-finite predictions")
 
 
-def load_network(weights_path: Path, config: ModelConfig) -> BioMedParse:
+def load_network(
+    weights_path: Path, config: ModelConfig, *, precision: Precision = "source-fp32"
+) -> BioMedParse:
     """Build the model and load native safetensors weights.
 
     The file must hold exactly the model's parameters, each with its shape, as
@@ -257,10 +284,14 @@ def load_network(weights_path: Path, config: ModelConfig) -> BioMedParse:
     Raises:
         AssetNotReadyError: The file cannot be read, or its tensor names, shapes,
             dtypes or values differ from the model's.
+        InvalidInputError: ``precision`` is invalid or unsupported in this process.
     """
     from medmlx_core.weights import load_tensors
 
-    model = build_model(config)
+    from biomedparse_mlx.precision import apply_precision_policy
+
+    parsed = parse_precision(precision)
+    model = build_model(config, precision="tf32" if parsed == "tf32" else "source-fp32")
     tensors = load_tensors(
         weights_path,
         model_id=config.id,
@@ -271,4 +302,6 @@ def load_network(weights_path: Path, config: ModelConfig) -> BioMedParse:
     )
     model.load_weights(list(tensors.items()), strict=True)
     model.eval()
+    if parsed != model.precision:
+        apply_precision_policy(model, parsed)
     return model

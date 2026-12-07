@@ -21,4 +21,6 @@ evaluate = _mx.eval
 compile_array_function = _mx.compile
 gelu = _nn.gelu
 relu = _nn.relu
-flatten_parameters = cast(UtilsRuntime, utils).tree_flatten
+_utils = cast(UtilsRuntime, utils)
+flatten_parameters = _utils.tree_flatten
+unflatten_parameters = _utils.tree_unflatten

@@ -15,9 +15,11 @@ from biomedparse_mlx.ontology import (
     DICOM_SUFFIXES,
     IMAGE_SUFFIXES,
     NIFTI_SUFFIXES,
+    Precision,
     Prompt,
     RunReceipt,
     model_config,
+    parse_precision,
 )
 
 if TYPE_CHECKING:
@@ -154,6 +156,7 @@ def run(
     ct_site: CtSite | None = None,
     overwrite: bool = False,
     instance_segmentation: bool = False,
+    precision: Precision = "source-fp32",
 ) -> dict[str, object]:
     """Segment a volume or a single 2D image; write a versioned receipt alongside it.
 
@@ -196,6 +199,12 @@ def run(
             does not write.
         instance_segmentation: Also write an ``instances`` array (and, for NIfTI,
             ``instances.nii.gz``).
+        precision: Execution precision tier (``"source-fp32"``, ``"tf32"``, or
+            ``"fast-bf16"``). ``"source-fp32"`` keeps full float32 products;
+            ``"tf32"`` opts into MLX TF32 float32 products before the first
+            matmul; ``"fast-bf16"`` casts backbone and decoder linear/conv2d
+            weights and compute to bfloat16 while keeping norms, softmax, and
+            final logits in float32.
 
     Returns:
         ``{"outputs": ..., "artifacts": ..., "details": ...}``. ``outputs`` maps
@@ -226,6 +235,7 @@ def run(
     from medmlx_core.weights import weights_revision
 
     # Check every argument before downloading weights or loading MLX.
+    parsed_precision = parse_precision(precision)
     for name, flag in (("overwrite", overwrite), ("instance_segmentation", instance_segmentation)):
         if not isinstance(cast(object, flag), bool):  # JSON callers can send "false"
             raise InvalidInputError(f"{name} must be true or false")
@@ -287,14 +297,27 @@ def run(
             image = load_dicom_slice(source, modality=windowing[0], ct_site=windowing[1])
         else:
             image = load_2d_image(source)
-        image_result = segment_image(
-            image,
-            prompts,
-            weights,
-            tokenizer,
-            existence_threshold=existence_threshold,
-            seed=seed,
-            prompt_batch_size=prompt_batch_size,
+        image_result = (
+            segment_image(
+                image,
+                prompts,
+                weights,
+                tokenizer,
+                existence_threshold=existence_threshold,
+                seed=seed,
+                prompt_batch_size=prompt_batch_size,
+            )
+            if parsed_precision == "source-fp32"
+            else segment_image(
+                image,
+                prompts,
+                weights,
+                tokenizer,
+                existence_threshold=existence_threshold,
+                seed=seed,
+                prompt_batch_size=prompt_batch_size,
+                precision=parsed_precision,
+            )
         )
         arrays = {
             "masks": image_result.masks,
@@ -307,7 +330,7 @@ def run(
             model_config().source_revision,
             prompts,
             image_result.backend.value,
-            "float32",
+            parsed_precision,
             image_result.masks.shape,
             slice_batch_size,
             seed,
@@ -326,16 +349,31 @@ def run(
             volume, affine = load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
         else:
             volume, affine = load_volume(source), None
-        result = segment_volume(
-            volume,
-            prompts,
-            weights,
-            tokenizer,
-            slice_batch_size=slice_batch_size,
-            prompt_batch_size=prompt_batch_size,
-            existence_threshold=existence_threshold,
-            seed=seed,
-            instance_segmentation=instance_segmentation,
+        result = (
+            segment_volume(
+                volume,
+                prompts,
+                weights,
+                tokenizer,
+                slice_batch_size=slice_batch_size,
+                prompt_batch_size=prompt_batch_size,
+                existence_threshold=existence_threshold,
+                seed=seed,
+                instance_segmentation=instance_segmentation,
+            )
+            if parsed_precision == "source-fp32"
+            else segment_volume(
+                volume,
+                prompts,
+                weights,
+                tokenizer,
+                slice_batch_size=slice_batch_size,
+                prompt_batch_size=prompt_batch_size,
+                existence_threshold=existence_threshold,
+                seed=seed,
+                instance_segmentation=instance_segmentation,
+                precision=parsed_precision,
+            )
         )
         arrays = {"segs": result.labels, "existence": result.existence_probabilities}
         if result.instances is not None:
@@ -345,7 +383,7 @@ def run(
             model_config().source_revision,
             prompts,
             result.backend.value,
-            "float32",
+            parsed_precision,
             result.labels.shape,
             slice_batch_size,
             seed,

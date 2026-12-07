@@ -24,6 +24,8 @@ class NormalizedConv(nn.Conv2d):
 
     def __call__(self, values: mx.array) -> mx.array:
         """Convolve and normalize NHWC features, then apply optional ReLU."""
+        if values.dtype != self.weight.dtype:
+            values = values.astype(self.weight.dtype)
         values = self.norm(super().__call__(values))
         return relu(values) if self._activation else values
 

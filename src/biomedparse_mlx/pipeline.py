@@ -12,10 +12,12 @@ from numpy.typing import NDArray
 from biomedparse_mlx.ontology import (
     Backend,
     ModelConfig,
+    Precision,
     Prompt,
     Segmentation,
     Volume,
     model_config,
+    parse_precision,
 )
 from biomedparse_mlx.volume import neighboring_batch, restore_labels, volume_geometry
 
@@ -131,6 +133,7 @@ def segment_volume(
     cancelled: Callable[[], bool] | None = None,
     config: ModelConfig | None = None,
     instance_segmentation: bool = False,
+    precision: Precision = "source-fp32",
 ) -> Segmentation:
     """Run the native model in bounded slice batches, preserving caller array geometry.
 
@@ -185,18 +188,26 @@ def segment_volume(
         raise ValueError("Invalid existence threshold or random seed")
     if not prompts or len({p.label for p in prompts}) != len(prompts):
         raise ValueError("At least one prompt with distinct labels is required")
+    parsed_precision = parse_precision(precision)
     from medmlx_core.runtime import import_mlx
 
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.model import load_network, require_finite_prediction
+    from biomedparse_mlx.precision import check_matmul_precision, request_precision
     from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic
     from biomedparse_mlx.text import encode_prompts
 
+    request_precision(parsed_precision)
     mx = import_mlx()
+    check_matmul_precision(parsed_precision)
     config = model_config() if config is None else config
     if instance_segmentation and config.edge_queries < 1:
         raise ValueError("instance_segmentation requires a model with edge_queries >= 1")
-    model = load_network(weights_path, config)
+    model = (
+        load_network(weights_path, config)
+        if parsed_precision == "source-fp32"
+        else load_network(weights_path, config, precision=parsed_precision)
+    )
     features = encode_prompts(
         model.sem_seg_head.predictor.language_encoder, prompts, tokenizer_path, config
     )

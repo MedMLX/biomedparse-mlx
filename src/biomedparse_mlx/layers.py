@@ -43,6 +43,8 @@ class Attention(nn.Module):
     def _project(self, values: mx.array, index: int) -> mx.array:
         """Apply the query (0), key (1) or value (2) slice of the packed projection."""
         width = values.shape[-1]
+        if values.dtype != self.in_proj_weight.dtype:
+            values = values.astype(self.in_proj_weight.dtype)
         return (
             values @ self.in_proj_weight[index * width : (index + 1) * width].T
             + self.in_proj_bias[index * width : (index + 1) * width]
@@ -91,6 +93,8 @@ class Attention(nn.Module):
                     (batch, heads, prompts * length, positions),
                 )
             mask = mx.where(mask, -float("inf"), 0.0)
+            if mask.dtype != q.dtype:
+                mask = mask.astype(q.dtype)
         out = mx.fast.scaled_dot_product_attention(
             q,
             keys,

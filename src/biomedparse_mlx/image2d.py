@@ -16,7 +16,15 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
-from biomedparse_mlx.ontology import Backend, ImageSegmentation, ModelConfig, Prompt, model_config
+from biomedparse_mlx.ontology import (
+    Backend,
+    ImageSegmentation,
+    ModelConfig,
+    Precision,
+    Prompt,
+    model_config,
+    parse_precision,
+)
 from biomedparse_mlx.preprocessing import Modality, normalize_intensity_slice
 from biomedparse_mlx.volume import square_padding
 
@@ -120,6 +128,7 @@ def segment_image(
     seed: int = 0,
     prompt_batch_size: int | None = None,
     config: ModelConfig | None = None,
+    precision: Precision = "source-fp32",
 ) -> ImageSegmentation:
     """Port of upstream's ``predict_image``: existence-gated per-prompt probability
     maps on the original image size. Upstream applies no slice NMS or class merge
@@ -151,16 +160,24 @@ def segment_image(
     height, width = channels.shape[:2]
     if min(height, width) < 1:
         raise ValueError("Image dimensions must be positive")
+    parsed_precision = parse_precision(precision)
     from medmlx_core.runtime import import_mlx
 
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.model import load_network, require_finite_prediction
+    from biomedparse_mlx.precision import check_matmul_precision, request_precision
     from biomedparse_mlx.resize import ResizeMode, resize
     from biomedparse_mlx.text import encode_prompts
 
+    request_precision(parsed_precision)
     mx = import_mlx()
+    check_matmul_precision(parsed_precision)
     config = model_config() if config is None else config
-    model = load_network(weights_path, config)
+    model = (
+        load_network(weights_path, config)
+        if parsed_precision == "source-fp32"
+        else load_network(weights_path, config, precision=parsed_precision)
+    )
     features = encode_prompts(
         model.sem_seg_head.predictor.language_encoder, prompts, tokenizer_path, config
     )

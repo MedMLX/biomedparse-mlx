@@ -62,9 +62,16 @@ class FocalModulation(nn.Module):
         for i, layer in enumerate(self.focal_layers):
             conv = layer[0]
             # MLX's depthwise kernel stops at 7x7; larger filters take the exact replacement.
-            filtered = (
-                depthwise_conv(context, conv.weight) if conv.weight.shape[1] > 7 else conv(context)
-            )
+            if conv.weight.shape[1] > 7:
+                dtype = context.dtype
+                filtered = depthwise_conv(
+                    context if dtype == mx.float32 else context.astype(mx.float32),
+                    conv.weight,
+                )
+                if dtype != mx.float32:
+                    filtered = filtered.astype(dtype)
+            else:
+                filtered = conv(context)
             context = gelu(filtered)
             total = total + context * gates[..., i : i + 1]
         # Preserve the source's two reductions, rather than changing summation order.
@@ -86,6 +93,10 @@ class FocalBlock(nn.Module):
         self.gamma_1 = mx.full((width,), 1e-4)
         self.gamma_2 = mx.full((width,), 1e-4)
         # Fusing the block's elementwise work is exact; the state stays a live input.
+        self._compiled = compile_array_function(self._apply, inputs=self.state)
+
+    def recompile(self) -> None:
+        """Rebuild the compiled residual graph after precision or module updates."""
         self._compiled = compile_array_function(self._apply, inputs=self.state)
 
     def __call__(self, values: mx.array) -> mx.array:

@@ -6,9 +6,10 @@ declared. Module is a partial interface: the runtime class subclasses dict and
 its state property returns the module itself.
 """
 
+from collections.abc import Callable
 from typing import Self
 
-from mlx.core import array
+from mlx.core import Dtype, array
 
 type ParameterTree = array | dict[str, ParameterTree] | list[ParameterTree]
 type Shape = int | tuple[int, ...]
@@ -18,6 +19,13 @@ class Module:
     @property
     def state(self) -> Self: ...
     def parameters(self) -> dict[str, ParameterTree]: ...
+    def named_modules(self) -> list[tuple[str, Module]]: ...
+    def update_modules(self, modules: dict[str, object], strict: bool = True) -> Self: ...
+    def set_dtype(
+        self,
+        dtype: Dtype,
+        predicate: Callable[[Dtype], bool] | None = ...,
+    ) -> None: ...
     def load_weights(
         self, file_or_weights: str | list[tuple[str, array]], strict: bool = True
     ) -> Self: ...
@@ -45,6 +53,7 @@ class Embedding(Module):
     def __call__(self, x: array) -> array: ...
 
 class Linear(Module):
+    weight: array
     def __init__(self, input_dims: int, output_dims: int, bias: bool = True) -> None: ...
     def __call__(self, x: array) -> array: ...
 
