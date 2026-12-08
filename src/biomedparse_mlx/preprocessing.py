@@ -38,6 +38,50 @@ class Modality(StrEnum):
     OTHER = "other"
 
 
+def _validate_modality(modality: Modality, ct_site: str | None) -> tuple[float, float] | None:
+    """Validate modality/site options and return fixed CT bounds, or None for ``OTHER``."""
+    if modality is Modality.CT:
+        if ct_site is None:
+            raise ValueError(f"Choose a CT site from {sorted(CT_WINDOWS)}")
+        if ct_site not in CT_WINDOWS:
+            raise ValueError(f"Unknown CT site {ct_site!r}; choose from {sorted(CT_WINDOWS)}")
+        return CT_WINDOWS[ct_site]
+    if ct_site is not None:
+        raise ValueError("ct_site only applies to CT modality")
+    return None
+
+
+def _rescale_clipped_slices(clipped: NDArray[np.float64]) -> NDArray[np.float32]:
+    """Rescale one 2D slice or 3D slice stack in-place to 0..255 float32."""
+    cmin = clipped.min(axis=(-2, -1), keepdims=True)
+    cmax = clipped.max(axis=(-2, -1), keepdims=True)
+    span = cmax - cmin
+    if not np.all(np.isfinite(span)) or np.any(span <= 0):
+        raise ValueError("Slice has no intensity range after windowing")
+    clipped -= cmin
+    clipped /= span
+    clipped *= 255.0
+    return clipped.astype(np.float32)
+
+
+def _normalize_slice(
+    data: NDArray[np.floating | np.integer],
+    ct_window: tuple[float, float] | None,
+) -> NDArray[np.float32]:
+    """Window and rescale one 2D slice in float64 precision, returning float32."""
+    values = data.astype(np.float64)
+    if ct_window is not None:
+        lower, upper = ct_window
+    else:
+        positive = values[values > 0]
+        if positive.size == 0:
+            raise ValueError("Non-CT slice has no positive intensities to normalize")
+        lo, hi = np.percentile(positive, (0.5, 99.5))
+        lower, upper = float(lo), float(hi)
+    clipped = np.clip(values, lower, upper)
+    return _rescale_clipped_slices(clipped)
+
+
 def normalize_intensity_slice(
     data: NDArray[np.floating | np.integer],
     *,
@@ -54,39 +98,16 @@ def normalize_intensity_slice(
 
     Returns:
         Float32 array of the slice's shape. Finite, nonconstant clipped data is
-        rescaled using its own minimum and maximum to span 0..255. This helper does
-        not check input finiteness; non-finite values can propagate into the result.
+        rescaled using its own minimum and maximum to span 0..255.
 
     Raises:
         ValueError: ``data`` is not 2D, the CT site is missing or unknown,
             ``ct_site`` is given for a non-CT modality, a non-CT slice has no
-            positive intensities, or the windowed slice is constant.
+            positive intensities, or the windowed slice is constant or non-finite.
     """
     if data.ndim != 2:
         raise ValueError("normalize_intensity_slice requires a single 2D slice")
-    values = data.astype(np.float64)
-    if modality is Modality.CT:
-        if ct_site is None:
-            raise ValueError(f"Choose a CT site from {sorted(CT_WINDOWS)}")
-        if ct_site not in CT_WINDOWS:
-            raise ValueError(f"Unknown CT site {ct_site!r}; choose from {sorted(CT_WINDOWS)}")
-        lower, upper = CT_WINDOWS[ct_site]
-    else:
-        if ct_site is not None:
-            raise ValueError("ct_site only applies to CT modality")
-        positive = values[values > 0]
-        if positive.size == 0:
-            raise ValueError("Non-CT slice has no positive intensities to normalize")
-        lower, upper = (
-            float(np.percentile(positive, 0.5)),
-            float(np.percentile(positive, 99.5)),
-        )
-    clipped = np.clip(values, lower, upper)
-    span = float(clipped.max() - clipped.min())
-    if span <= 0:
-        raise ValueError("Slice has no intensity range after windowing")
-    normalized = (clipped - clipped.min()) / span * 255.0
-    return normalized.astype(np.float32)
+    return _normalize_slice(data, _validate_modality(modality, ct_site))
 
 
 def normalize_volume_slices(
@@ -100,25 +121,20 @@ def normalize_volume_slices(
 
     Each slice along ``axis`` is windowed independently (see
     :func:`normalize_intensity_slice`), so percentiles and min/max are per slice.
-    Each slice is converted to float64 inside that helper, so ``data`` may keep
-    its stored dtype. Returns float32 with ``data``'s shape.
+    Converts one slice at a time to float64 and stores results directly into a
+    preallocated float32 array so peak host memory stays bounded to one volume.
+    Returns float32 with ``data``'s shape.
     """
     if data.ndim != 3 or min(data.shape) < 1:
         raise ValueError("normalize_volume_slices requires one nonempty 3D volume")
+    ct_window = _validate_modality(modality, ct_site)
     moved = np.moveaxis(data, axis, 0)
-    # Write each float32 slice into one preallocated slice-major array instead of
-    # keeping a list of slices and stacking them. Like the former ``np.stack``,
-    # each slice keeps the memory order of its normalized result (Fortran order
-    # for a Fortran-ordered NIfTI slice).
-    first = normalize_intensity_slice(moved[0], modality=modality, ct_site=ct_site)
-    depth, (height, width) = moved.shape[0], first.shape
-    if first.flags.f_contiguous and not first.flags.c_contiguous:
+    depth, height, width = moved.shape
+    # Preserve per-slice Fortran memory order (e.g. NIfTI volumes along axis 2).
+    if moved[0].flags.f_contiguous and not moved[0].flags.c_contiguous:
         normalized = np.empty((depth, width, height), dtype=np.float32).transpose(0, 2, 1)
     else:
         normalized = np.empty((depth, height, width), dtype=np.float32)
-    normalized[0] = first
-    for index in range(1, depth):
-        normalized[index] = normalize_intensity_slice(
-            moved[index], modality=modality, ct_site=ct_site
-        )
+    for index in range(depth):
+        normalized[index] = _normalize_slice(moved[index], ct_window)
     return np.moveaxis(normalized, 0, axis)

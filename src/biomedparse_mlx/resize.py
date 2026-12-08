@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import math
 from enum import StrEnum
+from functools import lru_cache
 
 import mlx.core as mx
 import numpy as np
 from numpy.typing import NDArray
 
-from biomedparse_mlx.mlx_types import from_numpy
+from biomedparse_mlx.mlx_types import evaluate, from_numpy
 
 
 class ResizeMode(StrEnum):
@@ -45,18 +46,19 @@ def nearest_indices(source: int, target: int) -> NDArray[np.intp]:
     return np.minimum(index, source - 1)
 
 
-def _weights(
+@lru_cache(maxsize=64)
+def _weights_np(
     source: int,
     target: int,
     mode: ResizeMode,
     antialias: bool,
-) -> tuple[mx.array, mx.array]:
-    """Compute source indices and interpolation weights for one resize axis."""
+) -> tuple[NDArray[np.int32], NDArray[np.float32]]:
+    """Compute cached source indices and interpolation weights for one resize axis."""
     scale = np.float32(source / target)
     center = (np.arange(target, dtype=np.float32) + np.float32(0.5)) * scale
     if mode is ResizeMode.NEAREST:
         index = nearest_indices(source, target).astype(np.int32)
-        return from_numpy(index[:, None]), mx.ones((target, 1))
+        return index[:, None], np.ones((target, 1), dtype=np.float32)
     if mode is ResizeMode.BILINEAR:
         position = np.maximum(center - np.float32(0.5), 0)
         left = np.floor(position).astype(np.int32)
@@ -78,12 +80,24 @@ def _weights(
         position = center - np.float32(0.5)
         index = np.floor(position).astype(np.int32)[:, None] + np.arange(-1, 3, dtype=np.int32)
         weight = _cubic(position[:, None] - index, -0.75)
-    return from_numpy(np.clip(index, 0, source - 1)), from_numpy(weight.astype(np.float32))
+    return np.clip(index, 0, source - 1), weight.astype(np.float32)
 
 
-def _uint8_bicubic_weights(
+def _weights(
+    source: int,
+    target: int,
+    mode: ResizeMode,
+    antialias: bool,
+) -> tuple[mx.array, mx.array]:
+    """Compute source indices and interpolation weights for one resize axis as MLX arrays."""
+    index, weight = _weights_np(source, target, mode, antialias)
+    return from_numpy(index), from_numpy(weight)
+
+
+@lru_cache(maxsize=64)
+def uint8_bicubic_weights(
     source: int, target: int
-) -> tuple[NDArray[np.intp], NDArray[np.int32], int]:
+) -> tuple[NDArray[np.int32], NDArray[np.int32], int]:
     """Fixed-point taps of Torch's CPU uint8 bicubic resize for one axis.
 
     Keys a=-0.75 at half-pixel positions in float64, with out-of-range taps
@@ -121,8 +135,38 @@ def _uint8_bicubic_weights(
     while precision < 22 and int(0.5 + largest * (1 << (precision + 1))) < (1 << 15):
         precision += 1
     fixed = np.trunc(merged * (1 << precision) + np.copysign(0.5, merged)).astype(np.int32)
-    index = np.minimum(start + np.arange(4), source - 1)
+    index = np.minimum(start + np.arange(4), source - 1).astype(np.int32)
     return index, fixed, precision
+
+
+def _separable_axis_contract(
+    values: mx.array, axis: int, index: mx.array, weights: mx.array
+) -> mx.array:
+    """Gather ``index`` along ``axis`` and contract with ``weights``."""
+    samples = mx.take(values, index, axis=axis)
+    shape = [1] * samples.ndim
+    shape[axis : axis + 2] = list(weights.shape)
+    return (samples * mx.reshape(weights, shape)).sum(axis=axis + 1)
+
+
+def resize_uint8_bicubic_array(values: mx.array, size: tuple[int, int]) -> mx.array:
+    """Resize a uint8 MLX NHWC batch with Torch's separable fixed-point bicubic kernel.
+
+    Matches :func:`resize_uint8_bicubic` bit-for-bit without copying back to NumPy.
+    """
+    if values.ndim != 4 or values.dtype != mx.uint8 or min(size) < 1:
+        raise ValueError("resize_uint8_bicubic requires uint8 NHWC input and a positive size")
+    result = values
+    for axis, target in ((2, size[1]), (1, size[0])):
+        if result.shape[axis] == target:
+            continue
+        index, weight, precision = uint8_bicubic_weights(result.shape[axis], target)
+        total = _separable_axis_contract(
+            result.astype(mx.int32), axis, from_numpy(index), from_numpy(weight)
+        )
+        rounded = (total + (1 << (precision - 1))) >> precision
+        result = mx.clip(rounded, 0, 255).astype(mx.uint8)
+    return result
 
 
 def resize_uint8_bicubic(values: NDArray[np.uint8], size: tuple[int, int]) -> NDArray[np.uint8]:
@@ -131,24 +175,16 @@ def resize_uint8_bicubic(values: NDArray[np.uint8], size: tuple[int, int]) -> ND
     Upstream BiomedParse resizes its uint8 volumes this way before casting to
     int. Unlike the float kernel, ATen resizes width then height in separate
     fixed-point passes, rounding and clamping to 0..255 after each one, so
-    results differ from a rounded float bicubic resize near strong edges. Host
-    preprocessing, before the model runs on Metal.
+    results differ from a rounded float bicubic resize near strong edges.
 
     Raises:
         ValueError: ``values`` is not a 4D uint8 array or ``size`` is not positive.
     """
     if values.ndim != 4 or values.dtype != np.uint8 or min(size) < 1:
         raise ValueError("resize_uint8_bicubic requires uint8 NHWC input and a positive size")
-    result = values
-    for axis, target in ((2, size[1]), (1, size[0])):
-        if result.shape[axis] == target:
-            continue
-        index, weight, precision = _uint8_bicubic_weights(result.shape[axis], target)
-        moved = np.moveaxis(result, axis, -1).astype(np.int32)
-        total = (moved[..., index] * weight).sum(axis=-1)
-        rounded = (total + (1 << (precision - 1))) >> precision
-        result = np.moveaxis(np.clip(rounded, 0, 255).astype(np.uint8), -1, axis)
-    return result
+    resized = resize_uint8_bicubic_array(from_numpy(values), size)
+    evaluate(resized)
+    return np.array(resized, dtype=np.uint8)
 
 
 def resize(
@@ -177,8 +213,5 @@ def resize(
         if values.shape[axis] == target:
             continue
         index, weights = _weights(values.shape[axis], target, mode, antialias)
-        samples = mx.take(values, index, axis=axis)
-        shape = [1] * samples.ndim
-        shape[axis : axis + 2] = list(weights.shape)
-        values = (samples * mx.reshape(weights, shape)).sum(axis=axis + 1)
+        values = _separable_axis_contract(values, axis, index, weights)
     return values

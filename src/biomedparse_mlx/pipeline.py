@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -109,13 +109,20 @@ def instance_labels(labels: NDArray[np.uint16], edges: NDArray[np.uint16]) -> ND
     Raises:
         ValueError: More than 65535 interior components would overflow uint16.
     """
-    from biomedparse_mlx._skimage import measure, segmentation
+    import skimage.measure
+    import skimage.segmentation
 
+    from biomedparse_mlx.dependency_types import callable_member
+
+    label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
+    expand_labels = cast(
+        Callable[..., NDArray[np.int64]], callable_member(skimage.segmentation, "expand_labels")
+    )
     interior = labels * (edges == 0)
-    components = measure.label(interior, connectivity=1)
+    components = label(interior, connectivity=1)
     if components.max(initial=0) > np.iinfo(np.uint16).max:
         raise ValueError("Instance labels support at most 65535 components")
-    expanded = segmentation.expand_labels(components, distance=1)
+    expanded = expand_labels(components, distance=1)
     return (expanded * (labels > 0)).astype(np.uint16)
 
 
@@ -194,7 +201,7 @@ def segment_volume(
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.model import load_network, require_finite_prediction
     from biomedparse_mlx.precision import check_matmul_precision, request_precision
-    from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic
+    from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic_array
     from biomedparse_mlx.text import encode_prompts
 
     request_precision(parsed_precision)
@@ -225,8 +232,9 @@ def segment_volume(
         pixels = neighboring_batch(volume, geometry, start, stop)
         model_size = (config.image_size, config.image_size)
         if pixels.dtype == np.uint8:
-            resized = resize_uint8_bicubic(pixels.astype(np.uint8, copy=False), model_size)
-            images = from_numpy(resized, dtype=mx.float32)
+            images = resize_uint8_bicubic_array(
+                from_numpy(pixels.astype(np.uint8, copy=False)), model_size
+            ).astype(mx.float32)
         else:
             images = resize(from_numpy(pixels, dtype=mx.float32), model_size, ResizeMode.BICUBIC)
             images = images.astype(mx.int32).astype(mx.float32)

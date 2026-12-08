@@ -71,30 +71,26 @@ def test_cli_exposes_precision_choices() -> None:
 def test_fast_bf16_casts_compute_and_keeps_norms_and_logits_fp32(tiny_config: ModelConfig) -> None:
     """fast-bf16 uses bfloat16 linear/conv layers while keeping norms and logits FP32."""
     import mlx.core as mx
+    from medmlx_core.precision_tiers import precision_layers
 
     from biomedparse_mlx.mlx_types import evaluate
     from biomedparse_mlx.model import build_model, require_finite_prediction
-    from biomedparse_mlx.precision import (
-        AutocastConv2d,
-        AutocastLinear,
-        Float32GroupNorm,
-        Float32LayerNorm,
-        apply_precision_policy,
-    )
+    from biomedparse_mlx.precision import apply_precision_policy
 
+    layers = precision_layers()
     model = build_model(tiny_config, precision="fast-bf16")
     assert model.precision == "fast-bf16"
-    assert isinstance(model.backbone.patch_embed.proj, AutocastConv2d)
+    assert isinstance(model.backbone.patch_embed.proj, layers.conv2d)
     assert model.backbone.patch_embed.proj.weight.dtype == mx.bfloat16
-    assert isinstance(model.backbone.patch_embed.norm, Float32LayerNorm)
+    assert isinstance(model.backbone.patch_embed.norm, layers.layer_norm)
     focal_layers = model.backbone.layers[0].blocks[0].modulation.focal_layers
     assert focal_layers[0][0].weight.dtype == mx.bfloat16
     assert focal_layers[3][0].weight.dtype == mx.float32
     layer_4 = model.sem_seg_head.pixel_decoder.layer_4
     assert layer_4.weight.dtype == mx.bfloat16
-    assert isinstance(layer_4.norm, Float32GroupNorm)
+    assert isinstance(layer_4.norm, layers.group_norm)
     predictor = model.sem_seg_head.predictor
-    assert isinstance(predictor.transformer_ffn_layers[0].linear1, AutocastLinear)
+    assert isinstance(predictor.transformer_ffn_layers[0].linear1, layers.linear)
     assert predictor.transformer_ffn_layers[0].linear1.weight.dtype == mx.bfloat16
     assert predictor.classifier.weight.dtype == mx.float32
     assert predictor.mask_embed.layers[-1].weight.dtype == mx.float32
@@ -139,20 +135,26 @@ def test_load_network_supports_fast_bf16_and_restores_strict_fp32(
     assert loaded.backbone.patch_embed.proj.weight.dtype == mx.bfloat16
 
 
-def test_tf32_precision_runs_and_rejects_mismatched_process_state() -> None:
-    """tf32 opts in before the first matmul and errors when the process disagrees."""
-    tf32_code = """
+_TF32_CFG_PRELUDE = """
+from dataclasses import replace
 import mlx.core as mx
 from biomedparse_mlx.model import build_model
 from biomedparse_mlx.ontology import model_config
-from dataclasses import replace
-
 cfg = replace(
     model_config(),
     image_size=32, embed_dim=8, depths=(1, 1, 1, 1), hidden_dim=32,
     heads=4, ffn_dim=64, encoder_layers=1, decoder_layers=3,
     queries=8, edge_queries=2, text_layers=2, text_context=8, text_vocabulary=32,
 )
+"""
+
+
+@pytest.mark.parametrize(
+    ("tf32_env", "body"),
+    [
+        (
+            None,
+            """
 try:
     model = build_model(cfg, precision="tf32")
 except ValueError as exc:
@@ -161,34 +163,15 @@ else:
     assert model.precision == "tf32"
     x = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
     assert mx.matmul(x, mx.ones((2, 2), dtype=mx.float32))[0, 0].item() == 2.0
-"""
-    env = os.environ.copy()
-    env.pop("MLX_ENABLE_TF32", None)
-    completed = subprocess.run(
-        [sys.executable, "-W", "ignore", "-c", tf32_code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-
-    mismatch_code = """
+""",
+        ),
+        (
+            "1",
+            """
 import sys
-import mlx.core as mx
 x = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
 if mx.matmul(x, mx.ones((2, 2), dtype=mx.float32))[0, 0].item() != 2.0:
     sys.exit(77)
-from biomedparse_mlx.model import build_model
-from biomedparse_mlx.ontology import model_config
-from dataclasses import replace
-
-cfg = replace(
-    model_config(),
-    image_size=32, embed_dim=8, depths=(1, 1, 1, 1), hidden_dim=32,
-    heads=4, ffn_dim=64, encoder_layers=1, decoder_layers=3,
-    queries=8, edge_queries=2, text_layers=2, text_context=8, text_vocabulary=32,
-)
 for tier in ("source-fp32", "fast-bf16"):
     try:
         build_model(cfg, precision=tier)
@@ -196,49 +179,40 @@ for tier in ("source-fp32", "fast-bf16"):
         assert "precision='tf32'" in str(exc), exc
     else:
         raise AssertionError(f"{tier} accepted a TF32 process")
-"""
-    env_tf32 = os.environ.copy()
-    env_tf32["MLX_ENABLE_TF32"] = "1"
-    mismatch = subprocess.run(
-        [sys.executable, "-W", "ignore", "-c", mismatch_code],
-        env=env_tf32,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if mismatch.returncode != 77:
-        assert mismatch.returncode == 0, mismatch.stderr
-
-    locked_fp32_code = """
-import mlx.core as mx
+""",
+        ),
+        (
+            "0",
+            """
 mx.matmul(mx.ones((2, 2), dtype=mx.float32), mx.ones((2, 2), dtype=mx.float32))[0, 0].item()
-from biomedparse_mlx.model import build_model
-from biomedparse_mlx.ontology import model_config
-from dataclasses import replace
-
-cfg = replace(
-    model_config(),
-    image_size=32, embed_dim=8, depths=(1, 1, 1, 1), hidden_dim=32,
-    heads=4, ffn_dim=64, encoder_layers=1, decoder_layers=3,
-    queries=8, edge_queries=2, text_layers=2, text_context=8, text_vocabulary=32,
-)
 try:
     build_model(cfg, precision="tf32")
 except ValueError as exc:
     assert "not active" in str(exc), exc
 else:
     raise AssertionError("tf32 accepted a process locked to full FP32")
-"""
-    env_fp32 = os.environ.copy()
-    env_fp32["MLX_ENABLE_TF32"] = "0"
-    locked = subprocess.run(
-        [sys.executable, "-W", "ignore", "-c", locked_fp32_code],
-        env=env_fp32,
+""",
+        ),
+    ],
+    ids=["opt-in", "tf32-process-rejects-fp32-tiers", "fp32-process-rejects-tf32"],
+)
+def test_tf32_precision_process_policy(tf32_env: str | None, body: str) -> None:
+    """tf32 opts in before the first matmul and errors when the process disagrees."""
+    env = os.environ.copy()
+    if tf32_env is None:
+        env.pop("MLX_ENABLE_TF32", None)
+    else:
+        env["MLX_ENABLE_TF32"] = tf32_env
+    completed = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", _TF32_CFG_PRELUDE + body],
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert locked.returncode == 0, locked.stderr
+    if tf32_env == "1" and completed.returncode == 77:
+        return
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.metal

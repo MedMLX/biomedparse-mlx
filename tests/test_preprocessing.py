@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -22,7 +23,7 @@ class ProcessingUtils(Protocol):
     Only reachable via ``sys.path`` once the pinned checkout is located, so this
     is imported dynamically (``importlib.import_module``) rather than with a
     static ``from inference_utils.processing_utils import ...`` pyright cannot
-    resolve, exactly as ``_dicom.py`` types the installed package.
+    resolve.
     """
 
     CT_WINDOWS: dict[str, list[float]]
@@ -135,9 +136,13 @@ def test_load_dicom_slice_matches_upstream_read_dicom() -> None:
     skimage = pytest.importorskip("skimage")
     pytest.importorskip("SimpleITK")
     read_dicom = _processing_utils(UPSTREAM).read_dicom
-    from biomedparse_mlx._dicom import dicom
+    import pydicom
 
-    dataset = dicom.dcmread(dicom_path.as_posix())
+    from biomedparse_mlx.dependency_types import callable_member
+    from biomedparse_mlx.image2d import DicomDataset
+
+    dcmread = cast(Callable[[str], DicomDataset], callable_member(pydicom, "dcmread"))
+    dataset = dcmread(dicom_path.as_posix())
     intensities = dataset.pixel_array * dataset.RescaleSlope + dataset.RescaleIntercept
     assert intensities.shape[0] == intensities.shape[1]  # square; padding is a no-op
 

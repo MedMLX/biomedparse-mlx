@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
+from medmlx_core.typing import MlxRuntime
 
 from biomedparse_mlx.backbone import FocalNet
 from biomedparse_mlx.decoder import BoltzFormer
@@ -129,7 +131,11 @@ class BioMedParse(nn.Module):
         from biomedparse_mlx.precision import cast_visual_input
 
         features = self.backbone(
-            cast_visual_input((images - self.pixel_mean) / self.pixel_std, self.precision)
+            cast_visual_input(
+                (images - self.pixel_mean) / self.pixel_std,
+                self.precision,
+                mx=cast(MlxRuntime, mx),
+            )
         )
         masks, scales = self.sem_seg_head.pixel_decoder(features)
         evaluate(masks, scales)

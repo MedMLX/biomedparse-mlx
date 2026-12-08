@@ -8,7 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from biomedparse_mlx.layers import EncoderLayer, position_encoding
-from biomedparse_mlx.mlx_types import relu
+from biomedparse_mlx.mlx_types import compile_array_function, relu
 from biomedparse_mlx.ontology import ModelConfig
 from biomedparse_mlx.resize import ResizeMode, resize
 
@@ -84,6 +84,11 @@ class PixelDecoder(nn.Module):
                 )
             setattr(self, f"layer_{i + 1}", NormalizedConv(width, width, 3, activation=True))
         self.mask_features = nn.Conv2d(width, width, 3, padding=1)
+        self._compiled = compile_array_function(self._apply, inputs=self.state)
+
+    def recompile(self) -> None:
+        """Rebuild the compiled FPN graph after precision or module updates."""
+        self._compiled = compile_array_function(self._apply, inputs=self.state)
 
     def __call__(self, features: tuple[mx.array, ...]) -> tuple[mx.array, tuple[mx.array, ...]]:
         """Fuse the four backbone maps (finest first) into FPN outputs.
@@ -91,6 +96,9 @@ class PixelDecoder(nn.Module):
         Returns the finest-resolution mask features (stride 4) and the three
         coarser scales (strides 32, 16, 8) used by the decoder, coarsest first.
         """
+        return self._compiled(features)
+
+    def _apply(self, features: tuple[mx.array, ...]) -> tuple[mx.array, tuple[mx.array, ...]]:
         values = self.layer_4(self.transformer(self.input_proj(features[-1])))
         scales = [values]
         for i in (2, 1, 0):

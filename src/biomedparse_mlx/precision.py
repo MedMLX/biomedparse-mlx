@@ -6,107 +6,31 @@ from typing import TYPE_CHECKING, cast
 
 import mlx.core as mx
 import mlx.nn as nn
+from medmlx_core.precision_tiers import (
+    Precision,
+    cast_visual_input,
+    check_matmul_precision,
+    copy_layer,
+    precision_layers,
+    request_precision,
+)
 
 from biomedparse_mlx.backbone import FocalBlock
+from biomedparse_mlx.decoder import BoltzFormer
 from biomedparse_mlx.layers import Attention
 from biomedparse_mlx.mlx_types import unflatten_parameters
-from biomedparse_mlx.ontology import Precision
-from biomedparse_mlx.pixel_decoder import NormalizedConv
+from biomedparse_mlx.pixel_decoder import NormalizedConv, PixelDecoder
+from biomedparse_mlx.text import LanguageEncoder
 
 if TYPE_CHECKING:
     from biomedparse_mlx.model import BioMedParse
 
-
-class AutocastLinear(nn.Linear):
-    """Linear layer that casts its input to the weight dtype before projection."""
-
-    def __call__(self, x: mx.array) -> mx.array:
-        """Cast ``x`` to the weight dtype before the linear product."""
-        if x.dtype != self.weight.dtype:
-            x = x.astype(self.weight.dtype)
-        return super().__call__(x)
-
-
-class AutocastConv2d(nn.Conv2d):
-    """2-D convolution layer that casts its input to the weight dtype."""
-
-    def __call__(self, x: mx.array) -> mx.array:
-        """Cast ``x`` to the weight dtype before convolution."""
-        if x.dtype != self.weight.dtype:
-            x = x.astype(self.weight.dtype)
-        return super().__call__(x)
-
-
-class Float32LayerNorm(nn.LayerNorm):
-    """Layer normalization evaluated in float32."""
-
-    def __call__(self, x: mx.array) -> mx.array:
-        """Cast ``x`` to float32 before layer normalization."""
-        if x.dtype != mx.float32:
-            x = x.astype(mx.float32)
-        return super().__call__(x)
-
-
-class Float32GroupNorm(nn.GroupNorm):
-    """Group normalization evaluated in float32."""
-
-    def __call__(self, x: mx.array) -> mx.array:
-        """Cast ``x`` to float32 before group normalization."""
-        if x.dtype != mx.float32:
-            x = x.astype(mx.float32)
-        return super().__call__(x)
-
-
-def _copy_layer[T: nn.Module](source: T, implementation: type[T]) -> T:
-    """Copy a flat MLX layer's state without altering its parameter tree paths."""
-    result = implementation.__new__(implementation)
-    dict[str, object].update(cast(dict[str, object], result), cast(dict[str, object], source))
-    vars(result).update(vars(source))
-    return result
-
-
-def _reduced_float32_matmul() -> bool:
-    # 1 + 2**-15 needs 16 mantissa bits and TF32 keeps 10, so a reduced product
-    # rounds it to 1. MLX takes the reduced path from 2x2 upward.
-    value = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
-    product = mx.matmul(value, mx.ones((2, 2), dtype=mx.float32))
-    return product[0, 0].item() != 2.0 + 2.0**-14
-
-
-def request_precision(precision: Precision) -> None:
-    """Request MLX TF32 float32 products when ``precision`` is ``"tf32"``."""
-    from medmlx_core.runtime import request_tf32
-
-    if precision == "tf32":
-        request_tf32(True)
-
-
-def check_matmul_precision(precision: Precision) -> None:
-    """Require the process-wide float32 product mode to match ``precision``.
-
-    Raises:
-        InvalidInputError: ``precision="tf32"`` cannot be activated, or a
-            non-TF32 precision was requested in a process already locked to TF32.
-    """
-    from medmlx_core.errors import InvalidInputError
-    from medmlx_core.runtime import require_tf32
-
-    if precision == "tf32":
-        require_tf32()
-        return
-    if _reduced_float32_matmul():
-        raise InvalidInputError(
-            f"precision={precision!r} requires full float32 products, but this process "
-            "runs them in TF32 (MLX_ENABLE_TF32=1). Pass precision='tf32', or "
-            "start a new process without MLX_ENABLE_TF32=1."
-        )
-
-
-def cast_visual_input(images: mx.array, precision: Precision) -> mx.array:
-    """Cast normalized visual input to the backbone compute dtype once at entry."""
-    if precision == "fast-bf16" and images.dtype != mx.bfloat16:
-        return images.astype(mx.bfloat16)
-    return images
+__all__ = [
+    "apply_precision_policy",
+    "cast_visual_input",
+    "check_matmul_precision",
+    "request_precision",
+]
 
 
 def apply_precision_policy(model: BioMedParse, precision: Precision) -> None:
@@ -128,20 +52,21 @@ def apply_precision_policy(model: BioMedParse, precision: Precision) -> None:
     fp32_ids.add(id(predictor.classifier))
     fp32_ids.add(id(predictor.mask_embed.layers[-1]))
 
+    layers = precision_layers()
     implementations: dict[type[nn.Module], type[nn.Module]] = {
-        nn.Linear: AutocastLinear,
-        nn.Conv2d: AutocastConv2d,
-        nn.LayerNorm: Float32LayerNorm,
-        nn.GroupNorm: Float32GroupNorm,
+        nn.Linear: cast(type[nn.Module], layers.linear),
+        nn.Conv2d: cast(type[nn.Module], layers.conv2d),
+        nn.LayerNorm: cast(type[nn.Module], layers.layer_norm),
+        nn.GroupNorm: cast(type[nn.Module], layers.group_norm),
     }
     if not bf16:
         implementations = {value: key for key, value in implementations.items()}
 
     replacements: list[tuple[str, nn.Module]] = []
-    focal_blocks: list[FocalBlock] = []
+    compilable: list[FocalBlock | PixelDecoder | LanguageEncoder | BoltzFormer] = []
     for name, module in model.named_modules():
-        if isinstance(module, FocalBlock):
-            focal_blocks.append(module)
+        if isinstance(module, (FocalBlock, PixelDecoder, LanguageEncoder, BoltzFormer)):
+            compilable.append(module)
         if id(module) in fp32_ids:
             continue
         if isinstance(module, NormalizedConv):
@@ -157,7 +82,7 @@ def apply_precision_policy(model: BioMedParse, precision: Precision) -> None:
             # 9x9 depthwise convolutions use a float32-only Metal kernel.
             continue
         implementation = implementations.get(type(module))
-        replacement = _copy_layer(module, implementation) if implementation else module
+        replacement = copy_layer(module, implementation) if implementation else module
         if bf16 and isinstance(replacement, (nn.Linear, nn.Conv2d)):
             replacement.set_dtype(mx.bfloat16)
         if replacement is not module:
@@ -166,6 +91,6 @@ def apply_precision_policy(model: BioMedParse, precision: Precision) -> None:
     if replacements:
         model.update_modules(cast(dict[str, object], unflatten_parameters(replacements)))
 
-    for block in focal_blocks:
-        block.recompile()
+    for module in compilable:
+        module.recompile()
     model.precision = precision

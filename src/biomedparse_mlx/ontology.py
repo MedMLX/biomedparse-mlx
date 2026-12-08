@@ -7,33 +7,22 @@ import math
 from dataclasses import dataclass, fields
 from enum import StrEnum
 from importlib.resources import files
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, cast
+
+from medmlx_core.precision_tiers import (
+    PRECISIONS as PRECISIONS,
+)
+from medmlx_core.precision_tiers import (
+    Precision as Precision,
+)
+from medmlx_core.precision_tiers import (
+    parse_precision as parse_precision,
+)
 
 if TYPE_CHECKING:
     import numpy as np
     from mlx.core import array
     from numpy.typing import NDArray
-
-
-type Precision = Literal["source-fp32", "tf32", "fast-bf16"]
-PRECISIONS: tuple[Precision, ...] = ("source-fp32", "tf32", "fast-bf16")
-
-
-def parse_precision(value: object) -> Precision:
-    """Validate an explicit execution precision tier.
-
-    Raises:
-        InvalidInputError: ``value`` is not ``"source-fp32"``, ``"tf32"``, or
-            ``"fast-bf16"``.
-    """
-    from medmlx_core.errors import InvalidInputError
-
-    for option in PRECISIONS:
-        if value == option:
-            return option
-    raise InvalidInputError(
-        f"precision must be 'source-fp32', 'tf32', or 'fast-bf16'; got {value!r}"
-    )
 
 
 class Backend(StrEnum):

@@ -10,8 +10,9 @@ capability is available natively once a compatible checkpoint is used.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -54,6 +55,14 @@ def load_2d_image(path: Path) -> NDArray[np.uint8]:
         return np.asarray(converted, dtype=np.uint8)
 
 
+class DicomDataset(Protocol):
+    """Minimal ``pydicom`` dataset attributes read by :func:`load_dicom_slice`."""
+
+    pixel_array: NDArray[np.integer | np.floating]
+    RescaleSlope: float
+    RescaleIntercept: float
+
+
 def load_dicom_slice(path: Path, *, modality: Modality, ct_site: str | None) -> NDArray[np.uint8]:
     """Upstream's ``inference_utils/processing_utils.py`` ``read_dicom``, stopped at
     0..255 (no resize/channel-stack; this package's own 2D resize follows instead).
@@ -68,14 +77,16 @@ def load_dicom_slice(path: Path, *, modality: Modality, ct_site: str | None) -> 
             prefix), the dataset has no rescale slope or intercept, or the pixel
             data is not a single 2D slice that windowing accepts.
     """
+    import pydicom
     from pydicom.errors import InvalidDicomError
 
-    from biomedparse_mlx._dicom import dicom
+    from biomedparse_mlx.dependency_types import callable_member
 
     if not path.is_file():
         raise FileNotFoundError(f"Input DICOM not found: {path}")
+    dcmread = cast(Callable[[str], DicomDataset], callable_member(pydicom, "dcmread"))
     try:
-        dataset = dicom.dcmread(path.as_posix())
+        dataset = dcmread(path.as_posix())
     except InvalidDicomError as error:
         raise ValueError(f"{path} is not a DICOM file: {error}") from error
     try:

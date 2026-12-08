@@ -12,7 +12,7 @@ import numpy as np
 
 from biomedparse_mlx.dependency_types import callable_member
 from biomedparse_mlx.layers import Attention
-from biomedparse_mlx.mlx_types import evaluate, from_numpy
+from biomedparse_mlx.mlx_types import compile_array_function, evaluate, from_numpy
 from biomedparse_mlx.ontology import ModelConfig, Prompt, PromptFeatures
 
 
@@ -86,10 +86,18 @@ class LanguageEncoder(nn.Module):
         self.encoder_transformer = LanguageTransformer(config)
         self.lang_proj = mx.zeros((config.hidden_dim, config.hidden_dim))
         self.logit_scale = mx.ones(())
+        self._compiled = compile_array_function(self._apply, inputs=self.state)
+
+    def recompile(self) -> None:
+        """Rebuild the compiled language encoder graph after precision updates."""
+        self._compiled = compile_array_function(self._apply, inputs=self.state)
+
+    def _apply(self, token_ids: mx.array) -> mx.array:
+        return self.encoder_transformer(token_ids) @ self.lang_proj
 
     def __call__(self, token_ids: mx.array) -> mx.array:
         """Project each encoded token into the decoder feature space."""
-        return self.encoder_transformer(token_ids) @ self.lang_proj
+        return self._compiled(token_ids)
 
 
 class TokenEncoding(Protocol):
