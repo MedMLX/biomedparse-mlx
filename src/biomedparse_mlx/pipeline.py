@@ -52,11 +52,13 @@ def postprocess(
     if count == 1:
         probabilities = probabilities * (scores > threshold)[..., None, None]
     else:
-        binary = mx.reshape(mx.transpose(probabilities > 0.5, (1, 0, 2, 3)), (batch, count, -1))
-        areas = binary.sum(axis=-1)
-        intersection = binary.astype(mx.float32) @ mx.transpose(
-            binary.astype(mx.float32), (0, 2, 1)
-        )
+        binary = mx.transpose(probabilities > 0.5, (1, 0, 2, 3))
+        areas = binary.sum(axis=(2, 3))
+        # Overlap counts are summed from one small product per image row. A single
+        # product over all pixels is many times slower on Metal, and both are
+        # exact while a slice holds fewer than 2**24 pixels.
+        rows = mx.transpose(binary.astype(mx.float32), (0, 2, 1, 3))
+        intersection = (rows @ mx.transpose(rows, (0, 1, 3, 2))).sum(axis=1)
         union = areas[:, :, None] + areas[:, None, :] - intersection
         iou = intersection / mx.maximum(union, 1)
         order = mx.argsort(-scores.T, axis=1)
@@ -74,7 +76,11 @@ def postprocess(
             suppressed = suppressed | ((overlaps > 0.5) & active)
         probabilities = probabilities * keep.T[..., None, None]
     with_background = mx.concatenate([mx.full((1, batch, height, width), 0.5), probabilities])
-    indices = mx.argmax(with_background, axis=0)
+    # The first index holding each pixel's maximum, as argmax returns it. Metal's
+    # argmax is several times slower than these reductions.
+    highest = mx.max(with_background, axis=0, keepdims=True)
+    ids = mx.arange(count + 1)[:, None, None, None]
+    indices = mx.min(mx.where(with_background == highest, ids, count), axis=0)
     return mx.array((0, *labels), dtype=mx.uint16)[indices]
 
 
