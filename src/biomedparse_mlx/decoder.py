@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from biomedparse_mlx.layers import FFN, CrossAttention, SelfAttention, position_encoding
-from biomedparse_mlx.mlx_types import compile_array_function, relu
+from biomedparse_mlx.mlx_types import relu
 from biomedparse_mlx.ontology import AttentionReplay, ModelConfig
 from biomedparse_mlx.resize import ResizeMode, resize
 from biomedparse_mlx.text import LanguageEncoder
@@ -100,40 +99,6 @@ class BoltzFormer(nn.Module):
         self.mask_embed = MaskMlp(width)
         self.class_embed = mx.zeros((width, width))
         self._config = config
-        self._compiled_decoder_layers: dict[
-            tuple[int, int],
-            Callable[
-                [mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array],
-                tuple[mx.array, mx.array, mx.array],
-            ],
-        ] = {}
-        self._compiled_heads: dict[
-            tuple[tuple[int, int], int],
-            Callable[[mx.array, mx.array], tuple[mx.array, mx.array]],
-        ] = {}
-        self._compiled_samplers: dict[
-            tuple[int, int],
-            Callable[[mx.array, mx.array], mx.array],
-        ] = {}
-        self.recompile()
-
-    @staticmethod
-    def _open_all_blocked(blocked: mx.array) -> mx.array:
-        return blocked & ~mx.all(blocked, axis=-1, keepdims=True)
-
-    def recompile(self) -> None:
-        """Rebuild compiled decoder graphs after precision or module updates."""
-        self._compiled_initial_state = compile_array_function(
-            self._initial_state_arrays, inputs=self.state
-        )
-        self._compiled_layer_memory = [
-            compile_array_function(attn.project_memory, inputs=attn.state)
-            for attn in self.transformer_cross_attention_layers
-        ]
-        self._compiled_blocked = compile_array_function(self._open_all_blocked)
-        self._compiled_decoder_layers.clear()
-        self._compiled_heads.clear()
-        self._compiled_samplers.clear()
 
     def image_memory(self, scales: tuple[mx.array, ...], mask_features: mx.array) -> ImageMemory:
         """Collect the prompt-independent decoder inputs of ``B`` encoded images."""
@@ -158,9 +123,8 @@ class BoltzFormer(nn.Module):
         height, width = memory.sizes[layer % 3]
         return (rows, self._config.heads, self._config.queries, height * width)
 
-    def _initial_state_arrays(
-        self, text: mx.array
-    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    def initial_state(self, text: mx.array) -> QueryState:
+        """Initial query/text self-attention for prompt tokens ``(rows, L, hidden)``."""
         config = self._config
         rows = text.shape[0]
         queries = mx.broadcast_to(
@@ -173,7 +137,7 @@ class BoltzFormer(nn.Module):
         combined = self.initial_self_attention_layer(
             mx.concatenate([queries, text], axis=1), combined_pos
         )
-        return (
+        return QueryState(
             self.initial_ffn_layer(combined[:, : config.queries]),
             combined[:, config.queries :],
             cls,
@@ -181,62 +145,12 @@ class BoltzFormer(nn.Module):
             combined_pos,
         )
 
-    def initial_state(self, text: mx.array) -> QueryState:
-        """Initial query/text self-attention for prompt tokens ``(rows, L, hidden)``."""
-        return QueryState(*self._compiled_initial_state(text))
-
     def layer_memory(self, layer: int, memory: ImageMemory) -> tuple[mx.array, mx.array]:
         """Project the per-image keys/values read by cross-attention ``layer``."""
         level = layer % 3
-        return self._compiled_layer_memory[layer](memory.sources[level], memory.positions[level])
-
-    def _decoder_layer_fn(
-        self, layer: int, prompts: int
-    ) -> Callable[
-        [mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array],
-        tuple[mx.array, mx.array, mx.array],
-    ]:
-        key = (layer, prompts)
-        fn = self._compiled_decoder_layers.get(key)
-        if fn is None:
-            config = self._config
-            cross = self.transformer_cross_attention_layers[layer]
-            self_attn = self.transformer_self_attention_layers[layer]
-            ffn = self.transformer_ffn_layers[layer]
-            cls_cross = self.classifier_cross_attention_layers[layer]
-            cls_ffn = self.classifier_ffn_layers[layer]
-
-            def apply(
-                queries_in: mx.array,
-                text_in: mx.array,
-                cls_in: mx.array,
-                query_pos: mx.array,
-                combined_pos: mx.array,
-                keys: mx.array,
-                values: mx.array,
-                mask: mx.array,
-            ) -> tuple[mx.array, mx.array, mx.array]:
-                queries = cross.attend(queries_in, (keys, values), query_pos, mask, prompts=prompts)
-                combined = self_attn(mx.concatenate([queries, text_in], axis=1), combined_pos)
-                cls = cls_cross(cls_in, combined, combined_pos)
-                return (
-                    ffn(combined[:, : config.queries]),
-                    combined[:, config.queries :],
-                    cls_ffn(cls),
-                )
-
-            fn = compile_array_function(
-                apply,
-                inputs=[
-                    cross.state,
-                    self_attn.state,
-                    ffn.state,
-                    cls_cross.state,
-                    cls_ffn.state,
-                ],
-            )
-            self._compiled_decoder_layers[key] = fn
-        return fn
+        return self.transformer_cross_attention_layers[layer].project_memory(
+            memory.sources[level], memory.positions[level]
+        )
 
     def decoder_layer(
         self,
@@ -252,85 +166,24 @@ class BoltzFormer(nn.Module):
         ``keys_values`` comes from ``layer_memory`` for ``B`` images; ``state`` has
         ``B * prompts`` image-major rows.
         """
-        queries, text, cls = self._decoder_layer_fn(layer, prompts)(
-            state.queries,
-            state.text,
-            state.cls,
+        config = self._config
+        queries = self.transformer_cross_attention_layers[layer].attend(
+            state.queries, keys_values, state.query_pos, mask, prompts=prompts
+        )
+        combined = self.transformer_self_attention_layers[layer](
+            mx.concatenate([queries, state.text], axis=1),
+            state.combined_pos,
+        )
+        cls = self.classifier_cross_attention_layers[layer](
+            state.cls, combined, state.combined_pos
+        )
+        return QueryState(
+            self.transformer_ffn_layers[layer](combined[:, : config.queries]),
+            combined[:, config.queries :],
+            self.classifier_ffn_layers[layer](cls),
             state.query_pos,
             state.combined_pos,
-            keys_values[0],
-            keys_values[1],
-            mask,
         )
-        return QueryState(queries, text, cls, state.query_pos, state.combined_pos)
-
-    def _head_fn(
-        self, size: tuple[int, int], prompts: int
-    ) -> Callable[[mx.array, mx.array], tuple[mx.array, mx.array]]:
-        key = (size, prompts)
-        fn = self._compiled_heads.get(key)
-        if fn is None:
-            config = self._config
-
-            def apply(output: mx.array, mask_features: mx.array) -> tuple[mx.array, mx.array]:
-                embedding = self.mask_embed(self.decoder_norm(output))
-                if embedding.dtype != mx.float32:
-                    embedding = embedding.astype(mx.float32)
-                batch, height, width, channels = mask_features.shape
-                rows = batch * prompts
-                flattened = mx.transpose(
-                    mx.reshape(mask_features, (batch, height * width, channels)), (0, 2, 1)
-                )
-                if flattened.dtype != mx.float32:
-                    flattened = flattened.astype(mx.float32)
-                # Broadcast each image's features over its prompts; the per-row matrix
-                # product keeps the (queries, hidden) x (hidden, h*w) shape of one pair.
-                masks = mx.reshape(
-                    mx.reshape(embedding, (batch, prompts, config.queries, channels))
-                    @ flattened[:, None],
-                    (rows, config.queries, height, width),
-                )
-                resized = resize(mx.transpose(masks, (0, 2, 3, 1)), size, ResizeMode.BILINEAR)
-                probabilities = mx.reshape(mx.sigmoid(resized), (rows, -1, config.queries))
-                probabilities = mx.transpose(probabilities, (0, 2, 1))[:, None]
-                probabilities = mx.broadcast_to(
-                    probabilities, (rows, config.heads, config.queries, size[0] * size[1])
-                )
-                return masks, probabilities
-
-            fn = compile_array_function(
-                apply, inputs=[self.decoder_norm.state, self.mask_embed.state]
-            )
-            self._compiled_heads[key] = fn
-        return fn
-
-    def _sampler_fn(
-        self, layer_id: int, sample_count: int
-    ) -> Callable[[mx.array, mx.array], mx.array]:
-        key = (layer_id, sample_count)
-        fn = self._compiled_samplers.get(key)
-        if fn is None:
-            mask_threshold = self._config.mask_threshold
-            temp = self._config.base_temperature / (2 + layer_id)
-
-            def apply(probabilities: mx.array, uniform: mx.array) -> mx.array:
-                eligible = probabilities < mask_threshold
-                scaled = probabilities / temp
-                masked_scaled = mx.where(eligible, scaled, -float("inf"))
-                max_scaled = mx.max(masked_scaled, axis=-1, keepdims=True)
-                # When every position is ineligible, max_scaled is -inf; zero it so
-                # exp(-inf - 0) = 0 without inf - inf = NaN.
-                safe_max = mx.where(mx.isfinite(max_scaled), max_scaled, 0.0)
-                weights = mx.exp(masked_scaled - safe_max)
-                weight_sum = weights.sum(axis=-1, keepdims=True)
-                weights = mx.where(weight_sum > 0, weights / mx.maximum(weight_sum, 1.0), 0.0)
-                remaining = (1 - weights) ** sample_count
-                disallowed = eligible & (uniform < remaining)
-                return disallowed & ~mx.all(disallowed, axis=-1, keepdims=True)
-
-            fn = compile_array_function(apply)
-            self._compiled_samplers[key] = fn
-        return fn
 
     def prediction_heads(
         self,
@@ -364,17 +217,57 @@ class BoltzFormer(nn.Module):
             position is disallowed. A query whose positions are all disallowed is
             opened fully, as upstream does.
         """
-        masks, probabilities = self._head_fn(size, prompts)(output, mask_features)
+        embedding = self.mask_embed(self.decoder_norm(output))
+        if embedding.dtype != mx.float32:
+            embedding = embedding.astype(mx.float32)
+        batch, height, width, channels = mask_features.shape
+        rows = batch * prompts
+        flattened = mx.transpose(
+            mx.reshape(mask_features, (batch, height * width, channels)), (0, 2, 1)
+        )
+        if flattened.dtype != mx.float32:
+            flattened = flattened.astype(mx.float32)
+        # Broadcast each image's features over its prompts; the per-row matrix
+        # product keeps the (queries, hidden) x (hidden, h*w) shape of one pair.
+        masks = mx.reshape(
+            mx.reshape(embedding, (batch, prompts, self._config.queries, channels))
+            @ flattened[:, None],
+            (rows, self._config.queries, height, width),
+        )
+        resized = resize(mx.transpose(masks, (0, 2, 3, 1)), size, ResizeMode.BILINEAR)
+        probabilities = mx.reshape(mx.sigmoid(resized), (rows, -1, self._config.queries))
+        probabilities = mx.transpose(probabilities, (0, 2, 1))[:, None]
+        probabilities = mx.broadcast_to(
+            probabilities, (rows, self._config.heads, self._config.queries, size[0] * size[1])
+        )
         if blocked is not None:
             if blocked.shape != probabilities.shape or blocked.dtype != mx.bool_:
                 raise ValueError("Replay requires bool blocked positions with the attention shape")
-            return masks, self._compiled_blocked(blocked)
+            return masks, blocked & ~mx.all(blocked, axis=-1, keepdims=True)
+        # `remaining` is the probability that a position is never selected by
+        # sample_ratio * H * W categorical draws. As in the pinned upstream
+        # source (`torch.rand_like(boltzmann_prob) < masked_prob`), each
+        # position and head is then blocked by its own independent uniform:
+        # the marginals of categorical draws, without their negative
+        # correlation between positions. Only the generator differs from Torch.
+        # Positions at or above mask_threshold are never blocked; the packaged
+        # threshold 1.1 exceeds every sigmoid value, so all are eligible.
+        eligible = probabilities < self._config.mask_threshold
+        temp = self._config.base_temperature / (2 + layer_id)
+        scaled = mx.where(eligible, probabilities / temp, -float("inf"))
+        maximum = mx.max(scaled, axis=-1, keepdims=True)
+        # An all-ineligible row has maximum -inf and zero sampling probability.
+        shifted = scaled - mx.where(mx.isfinite(maximum), maximum, 0.0)
+        weights = mx.exp(shifted)
+        weights = weights / mx.maximum(weights.sum(axis=-1, keepdims=True), 1.0)
+        remaining = (1 - weights) ** int(size[0] * size[1] * self._config.sample_ratio)
         if uniform is None:
-            uniform = mx.random.uniform(shape=probabilities.shape)
-        elif uniform.shape != probabilities.shape or uniform.dtype != mx.float32:
+            uniform = mx.random.uniform(shape=remaining.shape)
+        elif uniform.shape != remaining.shape or uniform.dtype != mx.float32:
             raise ValueError("Sampling uniforms must match the FP32 attention shape")
-        sample_count = int(size[0] * size[1] * self._config.sample_ratio)
-        return masks, self._sampler_fn(layer_id, sample_count)(probabilities, uniform)
+        disallowed = eligible & (uniform < remaining)
+        disallowed = disallowed & ~mx.all(disallowed, axis=-1, keepdims=True)
+        return masks, disallowed
 
     def __call__(
         self,

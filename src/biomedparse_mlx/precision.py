@@ -16,11 +16,9 @@ from medmlx_core.precision_tiers import (
 )
 
 from biomedparse_mlx.backbone import FocalBlock
-from biomedparse_mlx.decoder import BoltzFormer
 from biomedparse_mlx.layers import Attention
 from biomedparse_mlx.mlx_types import unflatten_parameters
-from biomedparse_mlx.pixel_decoder import NormalizedConv, PixelDecoder
-from biomedparse_mlx.text import LanguageEncoder
+from biomedparse_mlx.pixel_decoder import NormalizedConv
 
 if TYPE_CHECKING:
     from biomedparse_mlx.model import BioMedParse
@@ -63,9 +61,9 @@ def apply_precision_policy(model: BioMedParse, precision: Precision) -> None:
         implementations = {value: key for key, value in implementations.items()}
 
     replacements: list[tuple[str, nn.Module]] = []
-    compilable: list[FocalBlock | PixelDecoder | LanguageEncoder | BoltzFormer] = []
+    compilable: list[FocalBlock] = []
     for name, module in model.named_modules():
-        if isinstance(module, (FocalBlock, PixelDecoder, LanguageEncoder, BoltzFormer)):
+        if isinstance(module, FocalBlock):
             compilable.append(module)
         if id(module) in fp32_ids:
             continue
