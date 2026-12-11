@@ -22,7 +22,7 @@ Segment 3D medical images from text prompts with Microsoft BiomedParse v2 and na
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `biomedparse-v2` | 1.5 GB | 3.8 GB | Four organ prompts on a 768×768×101 abdominal CT |
+| `biomedparse-v2` | 1.5 GB | 3.9 GB | Four organ prompts on a 768×768×101 abdominal CT |
 
 ## Install
 
