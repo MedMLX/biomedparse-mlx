@@ -302,9 +302,13 @@ class Volume:
 
         if self.data.ndim != 3 or min(self.data.shape) < 1:
             raise ValueError("Input must be one nonempty three-dimensional volume")
-        if self.data.dtype.kind not in "uif" or not np.isfinite(self.data).all():
+        if self.data.dtype.kind not in "uif":
             raise ValueError("Input volume must contain finite real intensities")
-        if self.data.min() < 0 or self.data.max() > 255:
+        # Both extrema propagate NaN and expose infinities without a volume-sized mask.
+        low, high = self.data.min(), self.data.max()
+        if not np.isfinite(low) or not np.isfinite(high):
+            raise ValueError("Input volume must contain finite real intensities")
+        if low < 0 or high > 255:
             raise ValueError("Provide upstream modality-preprocessed intensities in 0..255")
 
 

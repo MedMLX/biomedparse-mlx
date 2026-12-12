@@ -116,20 +116,29 @@ def instance_labels(labels: NDArray[np.uint16], edges: NDArray[np.uint16]) -> ND
         ValueError: More than 65535 interior components would overflow uint16.
     """
     import skimage.measure
-    import skimage.segmentation
 
     from biomedparse_mlx.dependency_types import callable_member
 
     label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
-    expand_labels = cast(
-        Callable[..., NDArray[np.int64]], callable_member(skimage.segmentation, "expand_labels")
-    )
     interior = labels * (edges == 0)
     components = label(interior, connectivity=1)
     if components.max(initial=0) > np.iinfo(np.uint16).max:
         raise ValueError("Instance labels support at most 65535 components")
-    expanded = expand_labels(components, distance=1)
-    return (expanded * (labels > 0)).astype(np.uint16)
+    # At Euclidean distance one, only face neighbors can reach a removed edge.
+    # Read the unchanged interior on every pass so expansion never propagates.
+    source = components.astype(np.uint16)
+    del components
+    if not np.any(edges):
+        return source
+    expanded = source.copy()
+    # Match scipy.ndimage.distance_transform_edt ties: compare the last
+    # coordinate first, choosing the smaller coordinate at the first difference.
+    for axis, step in ((2, 1), (1, 1), (0, 1), (0, -1), (1, -1), (2, -1)):
+        neighbor = np.moveaxis(source, axis, 0)[::step][:-1]
+        target = np.moveaxis(expanded, axis, 0)[::step][1:]
+        np.copyto(target, neighbor, where=target == 0)
+    expanded[labels == 0] = 0
+    return expanded
 
 
 def segment_volume(

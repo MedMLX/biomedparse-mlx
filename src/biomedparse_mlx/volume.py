@@ -120,6 +120,9 @@ def neighboring_batch(
     previous = np.where(current == 0, min(1, depth - 1), current - 1)
     following = np.where(current == depth - 1, max(depth - 2, 0), current + 1)
     packed = slices[np.stack((current, previous, following), axis=1)].transpose(0, 2, 3, 1)
+    if geometry.padding == ((0, 0), (0, 0)):
+        # Advanced indexing already owns the batch. Zero-width pad would copy it.
+        return packed
     return np.pad(packed, ((0, 0), *geometry.padding, (0, 0)), mode="constant")
 
 

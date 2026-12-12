@@ -7,12 +7,15 @@ from importlib import import_module
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pytest
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 
+from biomedparse_mlx.dependency_types import callable_member
 from biomedparse_mlx.medmlx import MODEL, output_artifacts, run
 from biomedparse_mlx.ontology import Prompt
+from biomedparse_mlx.pipeline import instance_labels
 
 
 def test_describe_example_accepts_raw_ct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -92,3 +95,38 @@ def test_output_artifacts_name_each_written_file() -> None:
     two_d = output_artifacts({"mask": "m", "metadata": "r"}, prompts, is_nifti=False, is_2d=True)
     assert two_d["mask"]["kind"] == "binary_mask"
     assert two_d["mask"].get("grid_of") == "image_path"
+
+
+def test_instance_labels_match_all_face_neighbor_ties() -> None:
+    """Exhaust every subset of the six neighbors competing for an edge voxel."""
+    import skimage.measure
+    import skimage.segmentation
+    from numpy.typing import NDArray
+
+    labels = np.zeros((4 * 64, 3, 3), dtype=np.uint16)
+    edges = np.zeros_like(labels)
+    for subset in range(64):
+        z = 4 * subset + 1
+        labels[z, 1, 1] = edges[z, 1, 1] = 1
+        neighbors = ((z - 1, 1, 1), (z + 1, 1, 1), (z, 0, 1), (z, 2, 1), (z, 1, 0), (z, 1, 2))
+        for index, position in enumerate(neighbors):
+            if subset & (1 << index):
+                labels[position] = index + 2
+    label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
+    expand = cast(
+        Callable[..., NDArray[np.int64]], callable_member(skimage.segmentation, "expand_labels")
+    )
+    components = label(labels * (edges == 0), connectivity=1)
+    expected = (expand(components, distance=1) * (labels > 0)).astype(np.uint16)
+    np.testing.assert_array_equal(instance_labels(labels, edges), expected, strict=True)
+
+
+def test_instance_ids_fit_before_narrowing() -> None:
+    """The 65535th isolated component fits and one more must be rejected."""
+    labels = np.zeros((1, 512, 512), dtype=np.uint16)
+    labels[:, ::2, ::2] = 1
+    edges = np.zeros_like(labels)
+    with pytest.raises(ValueError, match="65535"):
+        instance_labels(labels, edges)
+    labels[0, 0, 0] = 0
+    assert instance_labels(labels, edges).max() == np.iinfo(np.uint16).max

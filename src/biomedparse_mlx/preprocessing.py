@@ -51,8 +51,10 @@ def _validate_modality(modality: Modality, ct_site: str | None) -> tuple[float, 
     return None
 
 
-def _rescale_clipped_slices(clipped: NDArray[np.float64]) -> NDArray[np.float32]:
-    """Rescale one 2D slice or 3D slice stack in-place to 0..255 float32."""
+def _rescale_clipped_slices(
+    clipped: NDArray[np.float64], out: NDArray[np.float32] | None
+) -> NDArray[np.float32]:
+    """Rescale clipped values directly into the destination slice."""
     cmin = clipped.min(axis=(-2, -1), keepdims=True)
     cmax = clipped.max(axis=(-2, -1), keepdims=True)
     span = cmax - cmin
@@ -60,26 +62,31 @@ def _rescale_clipped_slices(clipped: NDArray[np.float64]) -> NDArray[np.float32]
         raise ValueError("Slice has no intensity range after windowing")
     clipped -= cmin
     clipped /= span
-    clipped *= 255.0
-    return clipped.astype(np.float32)
+    # Keep the multiplication in float64 and round once, directly into the volume.
+    if out is None:
+        out = np.empty_like(clipped, dtype=np.float32)
+    np.multiply(clipped, 255.0, out=out)
+    return out
 
 
 def _normalize_slice(
     data: NDArray[np.floating | np.integer],
     ct_window: tuple[float, float] | None,
+    out: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float32]:
     """Window and rescale one 2D slice in float64 precision, returning float32."""
-    values = data.astype(np.float64)
     if ct_window is not None:
         lower, upper = ct_window
+        # Cast during clipping so a raw int16 CT needs only one float64 work slice.
+        values = np.clip(data, lower, upper, dtype=np.float64)
     else:
+        values = data.astype(np.float64)
         positive = values[values > 0]
         if positive.size == 0:
             raise ValueError("Non-CT slice has no positive intensities to normalize")
-        lo, hi = np.percentile(positive, (0.5, 99.5))
-        lower, upper = float(lo), float(hi)
-    clipped = np.clip(values, lower, upper)
-    return _rescale_clipped_slices(clipped)
+        lo, hi = np.percentile(positive, (0.5, 99.5), overwrite_input=True)
+        np.clip(values, float(lo), float(hi), out=values)
+    return _rescale_clipped_slices(values, out)
 
 
 def normalize_intensity_slice(
@@ -136,5 +143,5 @@ def normalize_volume_slices(
     else:
         normalized = np.empty((depth, height, width), dtype=np.float32)
     for index in range(depth):
-        normalized[index] = _normalize_slice(moved[index], ct_window)
+        _normalize_slice(moved[index], ct_window, normalized[index])
     return np.moveaxis(normalized, 0, axis)
