@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 from typing import cast
@@ -10,8 +11,22 @@ import pytest
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 
-from biomedparse_mlx.medmlx import output_artifacts, run
+from biomedparse_mlx.medmlx import MODEL, output_artifacts, run
 from biomedparse_mlx.ontology import Prompt
+
+
+def test_describe_example_accepts_raw_ct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the published example through input and CT window selection."""
+    example = cast(dict[str, object], MODEL["example_arguments"])
+    monkeypatch.chdir(tmp_path)
+    Path(str(example["image_path"])).touch()
+
+    def download(model_id: str) -> Path:
+        raise FileNotFoundError(model_id)
+
+    monkeypatch.setattr(import_module("medmlx_core.weights"), "weights_dir", download)
+    with pytest.raises(FileNotFoundError, match="biomedparse-v2"):
+        cast(Callable[..., object], run)(**example)
 
 
 @pytest.mark.parametrize(

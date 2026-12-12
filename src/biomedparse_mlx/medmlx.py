@@ -41,6 +41,13 @@ MODEL = {
     # Measured MLX peak for four prompts on a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 3.9,
     "summary": "Text-guided 3D segmentation with native MLX and slice existence classification.",
+    "example_arguments": {
+        "image_path": "abdomen_ct.nii.gz",
+        "modality": "ct",
+        "ct_site": "abdomen",
+        "prompt": "Visualization of the liver in abdominal CT imaging",
+        "output_dir": "biomedparse_out",
+    },
 }
 
 
