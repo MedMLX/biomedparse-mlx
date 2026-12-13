@@ -53,13 +53,15 @@ def _validate_modality(modality: Modality, ct_site: str | None) -> tuple[float, 
 
 def _rescale_clipped_slices(
     clipped: NDArray[np.float64], out: NDArray[np.float32] | None
-) -> NDArray[np.float32]:
+) -> NDArray[np.float32] | None:
     """Rescale clipped values directly into the destination slice."""
     cmin = clipped.min(axis=(-2, -1), keepdims=True)
     cmax = clipped.max(axis=(-2, -1), keepdims=True)
     span = cmax - cmin
-    if not np.all(np.isfinite(span)) or np.any(span <= 0):
+    if not np.all(np.isfinite(span)):
         raise ValueError("Slice has no intensity range after windowing")
+    if np.any(span <= 0):
+        return None
     clipped -= cmin
     clipped /= span
     # Keep the multiplication in float64 and round once, directly into the volume.
@@ -73,8 +75,12 @@ def _normalize_slice(
     data: NDArray[np.floating | np.integer],
     ct_window: tuple[float, float] | None,
     out: NDArray[np.float32] | None = None,
-) -> NDArray[np.float32]:
-    """Window and rescale one 2D slice in float64 precision, returning float32."""
+) -> NDArray[np.float32] | None:
+    """Window and rescale one 2D slice in float64 precision, returning float32.
+
+    Returns None for a blank slice: constant after the CT window, or without
+    positive intensities for another modality.
+    """
     if ct_window is not None:
         lower, upper = ct_window
         # Cast during clipping so a raw int16 CT needs only one float64 work slice.
@@ -83,7 +89,7 @@ def _normalize_slice(
         values = data.astype(np.float64)
         positive = values[values > 0]
         if positive.size == 0:
-            raise ValueError("Non-CT slice has no positive intensities to normalize")
+            return None
         lo, hi = np.percentile(positive, (0.5, 99.5), overwrite_input=True)
         np.clip(values, float(lo), float(hi), out=values)
     return _rescale_clipped_slices(values, out)
@@ -109,12 +115,16 @@ def normalize_intensity_slice(
 
     Raises:
         ValueError: ``data`` is not 2D, the CT site is missing or unknown,
-            ``ct_site`` is given for a non-CT modality, a non-CT slice has no
-            positive intensities, or the windowed slice is constant or non-finite.
+            ``ct_site`` is given for a non-CT modality, the slice is non-finite,
+            or the whole image has no intensity range (constant after the CT
+            window, or no positive intensities for another modality).
     """
     if data.ndim != 2:
         raise ValueError("normalize_intensity_slice requires a single 2D slice")
-    return _normalize_slice(data, _validate_modality(modality, ct_site))
+    normalized = _normalize_slice(data, _validate_modality(modality, ct_site))
+    if normalized is None:
+        raise ValueError("Image has no intensity range after windowing")
+    return normalized
 
 
 def normalize_volume_slices(
@@ -128,9 +138,15 @@ def normalize_volume_slices(
 
     Each slice along ``axis`` is windowed independently (see
     :func:`normalize_intensity_slice`), so percentiles and min/max are per slice.
+    A blank slice (constant after the CT window, or without positive intensities
+    for another modality) becomes zeros.
     Converts one slice at a time to float64 and stores results directly into a
     preallocated float32 array so peak host memory stays bounded to one volume.
     Returns float32 with ``data``'s shape.
+
+    Raises:
+        ValueError: ``data`` is not a nonempty 3D volume, the modality options are
+            invalid, a slice is non-finite, or no slice has an intensity range.
     """
     if data.ndim != 3 or min(data.shape) < 1:
         raise ValueError("normalize_volume_slices requires one nonempty 3D volume")
@@ -142,6 +158,11 @@ def normalize_volume_slices(
         normalized = np.empty((depth, width, height), dtype=np.float32).transpose(0, 2, 1)
     else:
         normalized = np.empty((depth, height, width), dtype=np.float32)
+    blank = 0
     for index in range(depth):
-        _normalize_slice(moved[index], ct_window, normalized[index])
+        if _normalize_slice(moved[index], ct_window, normalized[index]) is None:
+            normalized[index] = 0
+            blank += 1
+    if blank == depth:
+        raise ValueError("Volume has no intensity range after windowing")
     return np.moveaxis(normalized, 0, axis)

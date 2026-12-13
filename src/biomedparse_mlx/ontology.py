@@ -363,6 +363,8 @@ class RunReceipt:
     """Provenance and settings of one run, serialized to ``run.json``.
 
     ``shape`` is the output label array shape (the mask array shape for 2D input).
+    ``slice_axis`` is the volume axis the model sliced along, which the ``existence``
+    array indexes; it is None for 2D input.
     ``elapsed_seconds`` is wall-clock time from reading the input to the finished
     segmentation: it includes input loading, model loading, inference and
     postprocessing, but not the automatic weights download before it or the
@@ -381,3 +383,4 @@ class RunReceipt:
     elapsed_seconds: float
     instance_segmentation: bool = False
     prompt_batch_size: int | None = None
+    slice_axis: int | None = None

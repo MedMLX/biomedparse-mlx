@@ -1,8 +1,8 @@
 <div align="center">
 
-# biomedparse-mlx
+# BiomedParse
 
-Segment 3D medical images from text prompts with Microsoft BiomedParse v2 and native MLX.
+Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 
 [![PyPI](https://img.shields.io/pypi/v/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
@@ -10,9 +10,13 @@ Segment 3D medical images from text prompts with Microsoft BiomedParse v2 and na
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.3.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/biomedparse-v2-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
-<img src="https://raw.githubusercontent.com/MedMLX/biomedparse-mlx/main/docs/example-abdomen.png" alt="Abdominal CT segmented from four text prompts: liver, spleen and both kidneys" width="100%">
+<a href="https://medmlx.org/models/biomedparse-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/biomedparse-mlx/main/docs/example-abdomen.png" alt="Abdominal CT segmented from four text prompts: liver, spleen and both kidneys" width="100%"></a>
+
+<sub>Abdominal CT derived from AMOS22 (Ji et al., NeurIPS 2022), shared under CC BY-SA 4.0.</sub>
+
+[Model guide](https://medmlx.org/models/biomedparse-mlx/) · [Weights](https://huggingface.co/MedMLX/biomedparse-v2-mlx) · [Original model](https://github.com/microsoft/BiomedParse)
 
 </div>
 
@@ -65,6 +69,7 @@ downloads them ahead of time. To use your own copy, pass a folder containing
 | `slice_batch_size`, `prompt_batch_size` | Slices per model call (default 2) and maximum prompts per decoder group (default all) |
 | `existence_threshold`, `seed` | Existence-probability cutoff (default 0.5) and attention-sampling seed (default 0) |
 | `instance_segmentation` | Also split touching same-class structures into instances (volumes only) |
+| `precision` | `"source-fp32"` (default), `"tf32"` or `"fast-bf16"` execution tier |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |
 
 | Input | Preprocessing |
@@ -72,20 +77,23 @@ downloads them ahead of time. To use your own copy, pass a folder containing
 | `.npy`, `.npz` | Must already hold upstream's modality-specific preprocessing in the 0–255 range |
 | Raw NIfTI, DICOM | Windowed per slice with upstream's formulas: six fixed CT Hounsfield windows by site, or a 0.5–99.5 percentile window for other modalities |
 
-The slicing axis follows upstream's fixed shape heuristic.
-
 | Input | Outputs |
 | :--- | :--- |
-| Volume | `segmentation.npz` (`segs`: uint16 labels on the input grid; `existence`: prompt-by-slice probabilities) and `run.json` (role `metadata`) with the source revision, prompts and settings. NIfTI input also gets `segmentation.nii.gz` on the source affine. `instance_segmentation=True` adds an `instances` array (and `instances.nii.gz`) |
+| Volume | `segmentation.npz` (`segs`: uint16 labels on the input grid; `existence`: prompt-by-slice probabilities) and `run.json` (role `metadata`) with the source revision, prompts, settings and `slice_axis`. NIfTI input also gets `segmentation.nii.gz` on the source affine. `instance_segmentation=True` adds an `instances` array (and `instances.nii.gz`) |
 | 2D image | `segmentation.npz` with per-prompt `masks`, `probabilities` and `existence`, following upstream's `inference_2d.py` |
 
 - **Several prompts** on a volume are merged with per-slice mask NMS and an argmax
   against a 0.5 background. On a 2D image, masks of different prompts can overlap.
 - **Instances** use upstream's edge-refined connected-component split.
-- **2D images:** the released checkpoint is trained for 3D modalities, so 2D accuracy is
-  not established.
-- **Reproducibility:** keep the seed, backend, prompt order, image shape and batch
-  settings fixed. MLX and Torch use different random streams.
+
+### Limits
+
+| Topic | Behavior |
+| :--- | :--- |
+| Slicing axis | Upstream's shape rule picks it from the array shape alone: axis 0 when axes 1 and 2 differ by less than 50% of their mean, otherwise the shortest axis. A 512×512×N NIfTI with N of 308 or more is cut along axis 0, not axially. `slice_axis` in `run.json` names it, and `existence` indexes it |
+| Blank slices | A slice that is constant after the CT window, or has no positive intensities for another modality, becomes zeros. A volume or 2D image with no intensity range at all is rejected |
+| 2D images | The released checkpoint is trained for 3D modalities, so 2D accuracy is not established |
+| Reproducibility | Keep the seed, backend, prompt order, image shape and batch settings fixed. MLX and Torch use different random streams |
 
 ### Command line
 

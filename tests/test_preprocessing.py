@@ -14,7 +14,12 @@ from medmlx_core.volumes import read_volume
 from numpy.typing import NDArray
 from PIL import Image
 
-from biomedparse_mlx.preprocessing import CT_WINDOWS, Modality, normalize_intensity_slice
+from biomedparse_mlx.preprocessing import (
+    CT_WINDOWS,
+    Modality,
+    normalize_intensity_slice,
+    normalize_volume_slices,
+)
 
 
 class ProcessingUtils(Protocol):
@@ -163,3 +168,20 @@ def test_load_dicom_slice_matches_upstream_read_dicom() -> None:
     difference = np.abs(resized.astype(np.int16) - expected[..., 0].astype(np.int16))
     assert difference.max() <= 1
     assert float(np.mean(difference == 0, dtype=np.float64)) > 0.999
+
+
+@pytest.mark.parametrize(("modality", "site"), [(Modality.CT, "abdomen"), (Modality.OTHER, None)])
+def test_blank_slice_normalizes_to_zeros(modality: Modality, site: str | None) -> None:
+    """A blank slice inside a volume is zeros; the others match the single-slice result."""
+    rng = np.random.default_rng(0)
+    volume = rng.integers(-300, 400, (4, 6, 7)).astype(np.int16)
+    volume[2] = -1000 if modality is Modality.CT else 0
+    result = normalize_volume_slices(volume, 0, modality=modality, ct_site=site)
+    assert not result[2].any()
+    for index in (0, 1, 3):
+        expected = normalize_intensity_slice(volume[index], modality=modality, ct_site=site)
+        np.testing.assert_array_equal(result[index], expected)
+    with pytest.raises(ValueError, match="no intensity range"):
+        normalize_volume_slices(np.zeros_like(volume), 0, modality=modality, ct_site=site)
+    with pytest.raises(ValueError, match="no intensity range"):
+        normalize_intensity_slice(volume[2], modality=modality, ct_site=site)

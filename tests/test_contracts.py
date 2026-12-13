@@ -130,3 +130,27 @@ def test_instance_ids_fit_before_narrowing() -> None:
         instance_labels(labels, edges)
     labels[0, 0, 0] = 0
     assert instance_labels(labels, edges).max() == np.iinfo(np.uint16).max
+
+
+def test_instance_labels_crop_matches_full_array() -> None:
+    """Cropping to the foreground bounding box leaves the split unchanged, borders included."""
+    import skimage.measure
+    import skimage.segmentation
+    from numpy.typing import NDArray
+
+    labels = np.zeros((9, 10, 11), dtype=np.uint16)
+    labels[0:2, 0:3, 0:3] = 1
+    labels[4:6, 4:7, 5:8] = 2
+    labels[0, 6, 7] = 1
+    edges = np.zeros_like(labels)
+    edges[1, 1, 1] = 1
+    edges[5, 5, 6] = 1
+    label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
+    expand = cast(
+        Callable[..., NDArray[np.int64]], callable_member(skimage.segmentation, "expand_labels")
+    )
+    expected = (
+        expand(label(labels * (edges == 0), connectivity=1), distance=1) * (labels > 0)
+    ).astype(np.uint16)
+    np.testing.assert_array_equal(instance_labels(labels, edges), expected)
+    assert not instance_labels(np.zeros_like(labels), edges).any()

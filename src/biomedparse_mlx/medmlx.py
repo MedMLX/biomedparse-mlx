@@ -350,7 +350,7 @@ def run(
         from medmlx_core.volumes import write_volume
 
         from biomedparse_mlx.pipeline import segment_volume
-        from biomedparse_mlx.volume import load_nifti_volume, load_volume
+        from biomedparse_mlx.volume import load_nifti_volume, load_volume, volume_geometry
 
         if windowing is not None:
             volume, affine = load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
@@ -398,6 +398,7 @@ def run(
             perf_counter() - started,
             instance_segmentation,
             prompt_batch_size=prompt_batch_size,
+            slice_axis=volume_geometry(volume).axis,
         )
         nifti = {}
         if affine is not None:

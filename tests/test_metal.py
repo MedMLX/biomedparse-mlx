@@ -61,7 +61,9 @@ def test_uint8_bicubic_resize_matches_torch_uint8_kernel(source: int, target: in
     np.testing.assert_array_equal(actual.transpose(2, 0, 1), expected)
 
 
-@pytest.mark.parametrize("plane", [(218, 182), (164, 100), (82, 82), (669, 551), (512, 400)])
+@pytest.mark.parametrize(
+    "plane", [(218, 182), (164, 100), (82, 82), (669, 551), (512, 400), (512, 512)]
+)
 def test_restored_labels_match_upstream_nearest_resize(plane: tuple[int, int]) -> None:
     """Labels return to the source grid as upstream's process_output resizes them."""
     pytest.importorskip("torch")

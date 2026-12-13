@@ -132,12 +132,14 @@ def restore_labels(labels: NDArray[np.uint16], geometry: VolumeGeometry) -> NDAr
     Nearest-neighbor resize to the padded square side (Torch's legacy ``nearest``,
     as upstream's ``process_output``), remove the padding, and move the slice axis
     back, returning the original ``geometry.original_shape``. Only the
-    unpadded rows and columns are gathered.
+    unpadded rows and columns are gathered. A matching model grid returns a view.
     """
     from biomedparse_mlx.resize import nearest_indices
 
     source_h, source_w = labels.shape[-2:]
     target = geometry.square_size
+    if source_h == source_w == target and geometry.plane_shape == (target, target):
+        return np.moveaxis(labels, 0, geometry.axis)
     rows = nearest_indices(source_h, target)
     columns = nearest_indices(source_w, target)
     (top, _), (left, _) = geometry.padding

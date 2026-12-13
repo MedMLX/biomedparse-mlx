@@ -46,11 +46,21 @@ def postprocess(
     """
     import mlx.core as mx
 
+    return _merge_masks(masks, mx.sigmoid(existence), labels, threshold)
+
+
+def _merge_masks(
+    masks: mx.array, scores: mx.array, labels: tuple[int, ...], threshold: float
+) -> mx.array:
+    """Share the existence probabilities between semantic masks, edges and export."""
+    import mlx.core as mx
+
     probabilities = mx.sigmoid(masks)
-    scores = mx.sigmoid(existence)
     count, batch, height, width = masks.shape
     if count == 1:
-        probabilities = probabilities * (scores > threshold)[..., None, None]
+        # Background wins a tie at 0.5. Keep the sigmoid rounding near zero.
+        active = (scores[0, :, None, None] > threshold) & (probabilities[0] > 0.5)
+        return mx.where(active, mx.array(labels[0], dtype=mx.uint16), mx.array(0, dtype=mx.uint16))
     else:
         binary = mx.transpose(probabilities > 0.5, (1, 0, 2, 3))
         areas = binary.sum(axis=(2, 3))
@@ -120,6 +130,19 @@ def instance_labels(labels: NDArray[np.uint16], edges: NDArray[np.uint16]) -> ND
     from biomedparse_mlx.dependency_types import callable_member
 
     label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
+    if not labels.any():
+        return np.zeros(labels.shape, dtype=np.uint16)
+    # Only voxels inside the semantic foreground survive, and expansion reaches one
+    # voxel, so the bounding box of the foreground holds the whole result.
+    crop = tuple(
+        slice(int(span[0]), int(span[-1]) + 1)
+        for span in (
+            np.flatnonzero(labels.any(axis=tuple(a for a in range(3) if a != axis)))
+            for axis in range(3)
+        )
+    )
+    instances = np.zeros(labels.shape, dtype=np.uint16)
+    labels, edges = labels[crop], edges[crop]
     interior = labels * (edges == 0)
     components = label(interior, connectivity=1)
     if components.max(initial=0) > np.iinfo(np.uint16).max:
@@ -128,9 +151,10 @@ def instance_labels(labels: NDArray[np.uint16], edges: NDArray[np.uint16]) -> ND
     # Read the unchanged interior on every pass so expansion never propagates.
     source = components.astype(np.uint16)
     del components
+    expanded = instances[crop]
+    expanded[...] = source
     if not np.any(edges):
-        return source
-    expanded = source.copy()
+        return instances
     # Match scipy.ndimage.distance_transform_edt ties: compare the last
     # coordinate first, choosing the smaller coordinate at the first difference.
     for axis, step in ((2, 1), (1, 1), (0, 1), (0, -1), (1, -1), (2, -1)):
@@ -138,7 +162,7 @@ def instance_labels(labels: NDArray[np.uint16], edges: NDArray[np.uint16]) -> ND
         target = np.moveaxis(expanded, axis, 0)[::step][1:]
         np.copyto(target, neighbor, where=target == 0)
     expanded[labels == 0] = 0
-    return expanded
+    return instances
 
 
 def segment_volume(
@@ -263,19 +287,19 @@ def segment_volume(
         batch = stop - start
         logits = _resize_prompt_logits(prediction.mask_logits, batch, count, config.image_size)
         existence = mx.reshape(prediction.existence_logits, (batch, count)).T
-        merged = postprocess(logits, existence, label_ids, existence_threshold)
         probabilities = mx.sigmoid(existence)
+        merged = _merge_masks(logits, probabilities, label_ids, existence_threshold)
         if edges is None:
             evaluate(merged, probabilities)
         else:
             edge_logits = _resize_prompt_logits(
                 prediction.edge_logits, batch, count, config.image_size
             )
-            merged_edges = postprocess(edge_logits, existence, label_ids, existence_threshold)
+            merged_edges = _merge_masks(edge_logits, probabilities, label_ids, existence_threshold)
             evaluate(merged, probabilities, merged_edges)
-            edges[start:stop] = np.array(merged_edges)
-        labels[start:stop] = np.array(merged)
-        scores[:, start:stop] = np.array(probabilities)
+            edges[start:stop] = np.asarray(merged_edges)
+        labels[start:stop] = np.asarray(merged)
+        scores[:, start:stop] = np.asarray(probabilities)
         if progress is not None:
             progress(stop, depth)
     restored_labels = restore_labels(labels, geometry)
