@@ -4,13 +4,13 @@
 
 Segment 3D medical images from text prompts with Microsoft BiomedParse v2 and native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/biomedparse-mlx?color=555555)](https://pypi.org/project/biomedparse-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/biomedparse-mlx?color=555555)](https://pypi.org/project/biomedparse-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/biomedparse-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.3.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.3.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/biomedparse-v2-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/biomedparse-v2-mlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
 [Model guide](https://medmlx.org/models/biomedparse-mlx/) · [Weights](https://huggingface.co/MedMLX/biomedparse-v2-mlx) · [Original model](https://github.com/microsoft/BiomedParse)
 
