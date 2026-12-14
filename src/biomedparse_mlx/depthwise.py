@@ -1,13 +1,12 @@
 """Depthwise convolution for FocalNet filters too large for MLX's depthwise kernel.
 
-MLX 0.32.4 runs depthwise filters up to 7x7 on a dedicated kernel. Larger ones
+MLX 0.32.5 runs depthwise filters up to 7x7 on a dedicated kernel. Larger ones
 fall back to its grouped implicit GEMM with one channel per group: each
 threadgroup gathers one channel's taps from NHWC memory and fills only the
 first column of every 8x8 tile. This kernel issues the same 8x8 simdgroup
 multiply-accumulates over the same zero-padded 8-tap chunks, in the same
-order, so it returns bit-identical values. It is faster because each
-threadgroup stages one input patch for 8 channels and 8 output rows in
-threadgroup memory before the multiply-accumulates.
+order. For the trained 9x9 filters each group stages 16 rows of outputs
+for eight channels. Adjacent rows share weights and accumulate independently.
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ from typing import cast
 import mlx.core as mx
 from medmlx_core.typing import MetalKernel, MlxRuntime
 
-# One threadgroup covers 8 output rows x 8 columns x 8 channels; one simdgroup per channel.
+# Each SIMD group handles one channel of the input patch.
 _ROWS = 8
 _COLUMNS = 8
 _CHANNELS = 8
@@ -29,7 +28,7 @@ _CHANNELS = 8
 _SOURCE = f"""
 constexpr int K = KERNEL, KK = KERNEL * KERNEL, pad = KERNEL / 2;
 constexpr int chunks = ((KK + 15) / 16) * 2;
-constexpr int TY = {_ROWS}, TX = {_COLUMNS}, TC = {_CHANNELS};
+constexpr int TY = K == 9 ? 2 * {_ROWS} : {_ROWS}, TX = {_COLUMNS}, TC = {_CHANNELS};
 constexpr int PH = TY + K - 1, PW = TX + K - 1, PC = TC + 1;
 threadgroup float patch[PH * PW * PC];
 const int N = int(sizes[0]), H = int(sizes[1]), W = int(sizes[2]), C = int(sizes[3]);
@@ -57,20 +56,31 @@ if (c >= C) {{
 const int lane = int(thread_index_in_simdgroup);
 const int quad = lane / 4;
 const int fm = (quad & 4) + ((lane / 2) % 4), fn = (quad & 2) * 2 + (lane % 2) * 2;
-for (int r = 0; r < TY && y0 + r < H; ++r) {{
+constexpr int step = K == 9 ? 2 : 1;
+for (int r = 0; r < TY && y0 + r < H; r += step) {{
+  simdgroup_float8x8 second = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   _Pragma("unroll") for (int chunk = 0; chunk < chunks; ++chunk) {{
-    simdgroup_float8x8 a, b;
+    simdgroup_float8x8 a, a1, b;
     const int tap = chunk * 8 + fm;
     for (int e = 0; e < 2; ++e) {{
       const int t = chunk * 8 + fn + e;
-      a.thread_elements()[e] = t < KK ? patch[((r + t / K) * PW + fm + t % K) * PC + local] : 0.0f;
+      const int pos = ((r + t / K) * PW + fm + t % K) * PC + local;
+      a.thread_elements()[e] = t < KK ? patch[pos] : 0.0f;
+      if constexpr (step == 2) {{
+        a1.thread_elements()[e] = t < KK ? patch[pos + PW * PC] : 0.0f;
+      }}
       b.thread_elements()[e] = fn + e == 0 && tap < KK ? weight[c * KK + tap] : 0.0f;
     }}
     simdgroup_multiply_accumulate(acc, a, b, acc);
+    if constexpr (step == 2) simdgroup_multiply_accumulate(second, a1, b, second);
   }}
   if (fn == 0 && x0 + fm < W) {{
-    out[((n * H + y0 + r) * W + x0 + fm) * C + c] = acc.thread_elements()[0];
+    const int index = ((n * H + y0 + r) * W + x0 + fm) * C + c;
+    out[index] = acc.thread_elements()[0];
+    if (step == 2 && y0 + r + 1 < H) {{
+      out[index + W * C] = second.thread_elements()[0];
+    }}
   }}
 }}
 """
@@ -95,7 +105,7 @@ def depthwise_conv(values: mx.array, weight: mx.array) -> mx.array:
 
     Returns:
         The NHWC result, bit-identical to ``mx.conv2d(values, weight,
-        padding=K // 2, groups=C)`` for filters larger than 7x7 on MLX 0.32.4.
+        padding=K // 2, groups=C)`` for filters larger than 7x7 on MLX 0.32.5.
 
     Raises:
         ValueError: Shapes or dtypes are outside that contract, or the element
@@ -113,7 +123,8 @@ def depthwise_conv(values: mx.array, weight: mx.array) -> mx.array:
         raise ValueError(
             "Depthwise convolution requires float32 NHWC values and odd square filters"
         )
-    groups = batch * -(-height // _ROWS) * -(-width // _COLUMNS) * -(-channels // _CHANNELS)
+    rows = 2 * _ROWS if size == 9 else _ROWS
+    groups = batch * -(-height // rows) * -(-width // _COLUMNS) * -(-channels // _CHANNELS)
     sizes = mx.array([batch, height, width, channels], dtype=mx.uint32)
     return _kernel()(
         inputs=[values, weight, sizes],
