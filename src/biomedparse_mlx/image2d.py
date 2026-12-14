@@ -184,11 +184,7 @@ def segment_image(
     mx = import_mlx()
     check_matmul_precision(parsed_precision)
     config = model_config() if config is None else config
-    model = (
-        load_network(weights_path, config)
-        if parsed_precision == "source-fp32"
-        else load_network(weights_path, config, precision=parsed_precision)
-    )
+    model = load_network(weights_path, config, precision=parsed_precision)
     features = encode_prompts(
         model.sem_seg_head.predictor.language_encoder, prompts, tokenizer_path, config
     )
@@ -201,11 +197,7 @@ def segment_image(
         (config.image_size, config.image_size),
         ResizeMode.BICUBIC,
     )
-    prediction = (
-        model(batch, features)
-        if prompt_batch_size is None
-        else model(batch, features, prompt_batch_size=prompt_batch_size)
-    )
+    prediction = model(batch, features, prompt_batch_size=prompt_batch_size)
     require_finite_prediction(prediction)
     logits = resize(
         prediction.mask_logits[..., None],

@@ -233,7 +233,10 @@ def test_inference_rejects_nonfinite_model_outputs(
         ) -> SlicePrediction:
             return prediction
 
-    def load_network(_weights: Path, _config: ModelConfig) -> FakeModel:
+    def load_network(
+        _weights: Path, _config: ModelConfig, *, precision: str = "source-fp32"
+    ) -> FakeModel:
+        del precision
         return FakeModel()
 
     def encode_prompts(

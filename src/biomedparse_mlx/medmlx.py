@@ -304,27 +304,15 @@ def run(
             image = load_dicom_slice(source, modality=windowing[0], ct_site=windowing[1])
         else:
             image = load_2d_image(source)
-        image_result = (
-            segment_image(
-                image,
-                prompts,
-                weights,
-                tokenizer,
-                existence_threshold=existence_threshold,
-                seed=seed,
-                prompt_batch_size=prompt_batch_size,
-            )
-            if parsed_precision == "source-fp32"
-            else segment_image(
-                image,
-                prompts,
-                weights,
-                tokenizer,
-                existence_threshold=existence_threshold,
-                seed=seed,
-                prompt_batch_size=prompt_batch_size,
-                precision=parsed_precision,
-            )
+        image_result = segment_image(
+            image,
+            prompts,
+            weights,
+            tokenizer,
+            existence_threshold=existence_threshold,
+            seed=seed,
+            prompt_batch_size=prompt_batch_size,
+            precision=parsed_precision,
         )
         arrays = {
             "masks": image_result.masks,
@@ -356,31 +344,17 @@ def run(
             volume, affine = load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
         else:
             volume, affine = load_volume(source), None
-        result = (
-            segment_volume(
-                volume,
-                prompts,
-                weights,
-                tokenizer,
-                slice_batch_size=slice_batch_size,
-                prompt_batch_size=prompt_batch_size,
-                existence_threshold=existence_threshold,
-                seed=seed,
-                instance_segmentation=instance_segmentation,
-            )
-            if parsed_precision == "source-fp32"
-            else segment_volume(
-                volume,
-                prompts,
-                weights,
-                tokenizer,
-                slice_batch_size=slice_batch_size,
-                prompt_batch_size=prompt_batch_size,
-                existence_threshold=existence_threshold,
-                seed=seed,
-                instance_segmentation=instance_segmentation,
-                precision=parsed_precision,
-            )
+        result = segment_volume(
+            volume,
+            prompts,
+            weights,
+            tokenizer,
+            slice_batch_size=slice_batch_size,
+            prompt_batch_size=prompt_batch_size,
+            existence_threshold=existence_threshold,
+            seed=seed,
+            instance_segmentation=instance_segmentation,
+            precision=parsed_precision,
         )
         arrays = {"segs": result.labels, "existence": result.existence_probabilities}
         if result.instances is not None:
@@ -411,6 +385,7 @@ def run(
                     path, instances, grid, dtype=np.uint16
                 )
     details = asdict(receipt)
+    details["weights_revision"] = weights_revision(weights.parent)
     writes: dict[Path, Callable[[Path], object]] = {
         targets["mask"]: lambda path: np.savez_compressed(path, allow_pickle=False, **arrays),
         targets["metadata"]: lambda path: path.write_text(json.dumps(details, indent=2) + "\n"),
@@ -420,6 +395,5 @@ def run(
     publish(writes, remove=[path for role, path in targets.items() if role not in written])
     outputs = {"mask": str(targets["mask"]), "metadata": str(targets["metadata"])}
     outputs.update({role: str(targets[role]) for role in nifti})
-    details["weights_revision"] = weights_revision(weights.parent)
     artifacts = output_artifacts(outputs, prompts, is_nifti=is_nifti, is_2d=is_2d)
     return {"outputs": outputs, "artifacts": artifacts, "details": details}

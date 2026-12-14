@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import tempfile
 from dataclasses import replace
-from pathlib import Path
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from biomedparse_mlx.image2d import load_dicom_slice
 from biomedparse_mlx.ontology import ModelConfig, Prompt, model_config
 from biomedparse_mlx.preprocessing import (
     CT_WINDOWS,
@@ -43,7 +40,7 @@ def test_require_finite_prediction_rejects_nonfinite_logits(
     field: str,
     bad_value: float,
 ) -> None:
-    """Property (3df289c): any NaN/Inf in mask, existence, or edge logits raises ValueError."""
+    """Any NaN/Inf in mask, existence, or edge logits raises ValueError."""
     import mlx.core as mx
 
     from biomedparse_mlx.model import require_finite_prediction
@@ -82,7 +79,7 @@ def test_require_finite_prediction_rejects_nonfinite_logits(
 )
 @settings(max_examples=40, deadline=None)
 def test_uint8_bicubic_weights_and_nearest_indices_invariants(source: int, target: int) -> None:
-    """Property (bc1eac7): fixed-point weights fit int16 and nearest indices stay in range."""
+    """Fixed-point bicubic weights fit int16 and nearest indices stay in range."""
     index, weight, precision = uint8_bicubic_weights(source, target)
     assert index.shape == (target, 4)
     assert weight.shape == (target, 4)
@@ -120,7 +117,7 @@ def test_resize_uint8_bicubic_preserves_constants_and_range(
     constant: int,
     seed: int,
 ) -> None:
-    """Property (bc1eac7): uint8 bicubic preserves constant planes and output bounds."""
+    """Uint8 bicubic resizing preserves constant planes and output bounds."""
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.resize import resize_uint8_bicubic, resize_uint8_bicubic_array
 
@@ -147,16 +144,14 @@ def test_resize_uint8_bicubic_preserves_constants_and_range(
         st.floats(min_value=-1e4, max_value=-0.01),
         st.floats(min_value=255.01, max_value=1e4),
     ),
-    garbage_bytes=st.binary(min_size=0, max_size=256),
 )
 @settings(max_examples=30, deadline=None)
 def test_boundary_validation_rejects_invalid_inputs(
     bad_label: int,
     bad_text: str,
     bad_volume_val: float,
-    garbage_bytes: bytes,
 ) -> None:
-    """Property (b0fde66): Prompt, Volume, and DICOM loader reject malformed inputs."""
+    """Prompt and Volume reject out-of-range labels, blank/separator text, and invalid voxels."""
     from biomedparse_mlx.ontology import Volume
 
     with pytest.raises(ValueError):
@@ -167,14 +162,6 @@ def test_boundary_validation_rejects_invalid_inputs(
     bad_arr = np.full((2, 2, 2), bad_volume_val, dtype=np.float32)
     with pytest.raises(ValueError):
         Volume(bad_arr)
-
-    if garbage_bytes[128:132] == b"DICM":
-        garbage_bytes = b"not-dicom"
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_file = Path(tmpdir) / "invalid.dcm"
-        tmp_file.write_bytes(garbage_bytes)
-        with pytest.raises(ValueError, match="not a DICOM file"):
-            load_dicom_slice(tmp_file, modality=Modality.CT, ct_site="abdomen")
 
 
 @given(

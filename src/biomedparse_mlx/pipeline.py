@@ -249,11 +249,7 @@ def segment_volume(
     config = model_config() if config is None else config
     if instance_segmentation and config.edge_queries < 1:
         raise ValueError("instance_segmentation requires a model with edge_queries >= 1")
-    model = (
-        load_network(weights_path, config)
-        if parsed_precision == "source-fp32"
-        else load_network(weights_path, config, precision=parsed_precision)
-    )
+    model = load_network(weights_path, config, precision=parsed_precision)
     features = encode_prompts(
         model.sem_seg_head.predictor.language_encoder, prompts, tokenizer_path, config
     )
@@ -277,11 +273,7 @@ def segment_volume(
         else:
             images = resize(from_numpy(pixels, dtype=mx.float32), model_size, ResizeMode.BICUBIC)
             images = images.astype(mx.int32).astype(mx.float32)
-        prediction = (
-            model(images, features)
-            if prompt_batch_size is None
-            else model(images, features, prompt_batch_size=prompt_batch_size)
-        )
+        prediction = model(images, features, prompt_batch_size=prompt_batch_size)
         require_finite_prediction(prediction)
         count = len(prompts)
         batch = stop - start
