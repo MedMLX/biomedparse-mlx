@@ -58,7 +58,6 @@ class BioMedParse(nn.Module):
         from medmlx_core.runtime import import_mlx
 
         from biomedparse_mlx.precision import (
-            apply_cache_limit,
             apply_precision_policy,
             check_matmul_precision,
             request_precision,
@@ -66,7 +65,7 @@ class BioMedParse(nn.Module):
 
         parsed = parse_precision(precision)
         request_precision(parsed)
-        apply_cache_limit(import_mlx())
+        import_mlx()
         check_matmul_precision(parsed)
         super().__init__()
         self.backbone = FocalNet(config)

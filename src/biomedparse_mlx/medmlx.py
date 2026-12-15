@@ -423,10 +423,10 @@ def run(
     if weights_path is None:
         from medmlx_core.runtime import import_mlx
 
-        from biomedparse_mlx.precision import apply_cache_limit, request_precision
+        from biomedparse_mlx.precision import request_precision
 
         request_precision(parsed_precision)
-        apply_cache_limit(import_mlx())
+        import_mlx()
     weights, tokenizer = assets or _assets(None)
     return _segment(
         case,
@@ -462,7 +462,6 @@ class BiomedParseModel:
 
         from biomedparse_mlx.model import load_network
         from biomedparse_mlx.precision import (
-            apply_cache_limit,
             check_matmul_precision,
             request_precision,
         )
@@ -470,7 +469,6 @@ class BiomedParseModel:
         parsed = parse_precision(precision)
         request_precision(parsed)
         mx = import_mlx()
-        apply_cache_limit(mx)
         check_matmul_precision(parsed)
         weights, tokenizer = _assets(weights_path)
         self._mx: MlxRuntime = mx

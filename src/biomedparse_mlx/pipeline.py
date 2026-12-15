@@ -241,7 +241,6 @@ def segment_volume(
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.model import load_network, require_finite_prediction
     from biomedparse_mlx.precision import (
-        apply_cache_limit,
         check_matmul_precision,
         request_precision,
     )
@@ -250,7 +249,6 @@ def segment_volume(
 
     request_precision(parsed_precision)
     mx = import_mlx()
-    apply_cache_limit(mx)
     check_matmul_precision(parsed_precision)
     config = model_config() if config is None else config
     if instance_segmentation and config.edge_queries < 1:

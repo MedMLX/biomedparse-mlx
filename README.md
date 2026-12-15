@@ -36,7 +36,7 @@ source .venv/bin/activate
 uv pip install "biomedparse-mlx>=0.3.1"
 ```
 
-The `precision` argument and the `slice_axis` field in `run.json` require the [development version](https://github.com/MedMLX/biomedparse-mlx/tree/dev).
+`run` takes a `precision` argument, and `run.json` records the `slice_axis` of 3D inputs.
 
 ## Run
 
