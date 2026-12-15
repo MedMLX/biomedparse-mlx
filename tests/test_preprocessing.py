@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -92,12 +91,13 @@ def test_normalize_intensity_slice_matches_upstream_process_intensity_image(
     pytest.importorskip("SimpleITK")
     process_intensity_image = _processing_utils(UPSTREAM).process_intensity_image
 
-    root = Path.home() / ".cache/medmlx/test-data"
+    from tests.real_images import test_data_path
+
     if modality is Modality.CT:
-        ct = read_volume(root / "hcc_063_ct.nii.gz", dtype=np.float64)
+        ct = read_volume(test_data_path("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"), dtype=np.float64)
         data = ct.data[128:384, 128:384, 64]
     else:
-        with Image.open(root / "chest_xray.jpg") as image:
+        with Image.open(test_data_path("MEDMLX_TEST_XRAY", "chest_xray.jpg")) as image:
             xray = np.asarray(image.convert("L"), dtype=np.float64)
         data = xray[:256, :256]
     expected = process_intensity_image(data.copy(), modality is Modality.CT, ct_site)
@@ -143,11 +143,7 @@ def test_load_dicom_slice_matches_upstream_read_dicom() -> None:
     read_dicom = _processing_utils(UPSTREAM).read_dicom
     import pydicom
 
-    from biomedparse_mlx.dependency_types import callable_member
-    from biomedparse_mlx.image2d import DicomDataset
-
-    dcmread = cast(Callable[[str], DicomDataset], callable_member(pydicom, "dcmread"))
-    dataset = dcmread(dicom_path.as_posix())
+    dataset = pydicom.dcmread(dicom_path.as_posix())
     intensities = dataset.pixel_array * dataset.RescaleSlope + dataset.RescaleIntercept
     assert intensities.shape[0] == intensities.shape[1]  # square; padding is a no-op
 

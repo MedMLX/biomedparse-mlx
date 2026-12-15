@@ -5,9 +5,12 @@ from __future__ import annotations
 import math
 from enum import StrEnum
 from functools import lru_cache
+from typing import cast
 
 import mlx.core as mx
 import numpy as np
+from medmlx_core.resize_2d import interpolate_bicubic, interpolate_bilinear
+from medmlx_core.typing import MlxRuntime
 from numpy.typing import NDArray
 
 from biomedparse_mlx.mlx_types import evaluate, from_numpy
@@ -59,27 +62,15 @@ def _weights_np(
     if mode is ResizeMode.NEAREST:
         index = nearest_indices(source, target).astype(np.int32)
         return index[:, None], np.ones((target, 1), dtype=np.float32)
-    if mode is ResizeMode.BILINEAR:
-        position = np.maximum(center - np.float32(0.5), 0)
-        left = np.floor(position).astype(np.int32)
-        fraction = position - left
-        index = left[:, None] + np.arange(2, dtype=np.int32)
-        weight = np.stack((1 - fraction, fraction), axis=-1).astype(np.float32)
-    elif antialias:
-        # Antialiased bicubic widens the kernel by the downscale factor and uses
-        # Keys a=-0.5, as Torch's antialias path does.
-        support = 2 * max(float(scale), 1)
-        left = np.maximum((center - support + 0.5).astype(np.int32), 0)
-        right = np.minimum((center + support + 0.5).astype(np.int32), source)
-        index = left[:, None] + np.arange(2 * math.ceil(support) + 1, dtype=np.int32)
-        weight = _cubic((index - center[:, None] + 0.5) / max(float(scale), 1), -0.5)
-        weight = np.where(index < right[:, None], weight, 0)
-        weight = weight / weight.sum(axis=-1, keepdims=True)
-    else:
-        # Plain bicubic uses Keys a=-0.75, Torch's default for F.interpolate.
-        position = center - np.float32(0.5)
-        index = np.floor(position).astype(np.int32)[:, None] + np.arange(-1, 3, dtype=np.int32)
-        weight = _cubic(position[:, None] - index, -0.75)
+    # Antialiased bicubic widens the kernel by the downscale factor and uses
+    # Keys a=-0.5, as Torch's antialias path does.
+    support = 2 * max(float(scale), 1)
+    left = np.maximum((center - support + 0.5).astype(np.int32), 0)
+    right = np.minimum((center + support + 0.5).astype(np.int32), source)
+    index = left[:, None] + np.arange(2 * math.ceil(support) + 1, dtype=np.int32)
+    weight = _cubic((index - center[:, None] + 0.5) / max(float(scale), 1), -0.5)
+    weight = np.where(index < right[:, None], weight, 0)
+    weight = weight / weight.sum(axis=-1, keepdims=True)
     return np.clip(index, 0, source - 1), weight.astype(np.float32)
 
 
@@ -154,7 +145,7 @@ def resize_uint8_bicubic_array(values: mx.array, size: tuple[int, int]) -> mx.ar
 
     Matches :func:`resize_uint8_bicubic` bit-for-bit without copying back to NumPy.
     """
-    if values.ndim != 4 or values.dtype != mx.uint8 or min(size) < 1:
+    if values.ndim != 4 or values.dtype != mx.uint8 or min(values.shape) < 1 or min(size) < 1:
         raise ValueError("resize_uint8_bicubic requires uint8 NHWC input and a positive size")
     result = values
     for axis, target in ((2, size[1]), (1, size[0])):
@@ -180,7 +171,7 @@ def resize_uint8_bicubic(values: NDArray[np.uint8], size: tuple[int, int]) -> ND
     Raises:
         ValueError: ``values`` is not a 4D uint8 array or ``size`` is not positive.
     """
-    if values.ndim != 4 or values.dtype != np.uint8 or min(size) < 1:
+    if values.ndim != 4 or values.dtype != np.uint8 or min(values.shape) < 1 or min(size) < 1:
         raise ValueError("resize_uint8_bicubic requires uint8 NHWC input and a positive size")
     resized = resize_uint8_bicubic_array(from_numpy(values), size)
     evaluate(resized)
@@ -204,10 +195,17 @@ def resize(
         ValueError: ``values`` is not 4D, ``size`` is not positive, or ``antialias``
             is requested for another mode.
     """
-    if values.ndim != 4 or min(size) < 1:
+    if values.ndim != 4 or min(values.shape) < 1 or min(size) < 1:
         raise ValueError("resize requires NHWC input and positive output dimensions")
     if antialias and mode is not ResizeMode.BICUBIC:
         raise ValueError("Only bicubic antialias is implemented")
+    if not antialias and mode in (ResizeMode.BILINEAR, ResizeMode.BICUBIC):
+        if values.shape[1:3] == size:
+            return values
+        nchw = mx.transpose(values.astype(mx.float32), (0, 3, 1, 2))
+        kernel = interpolate_bilinear if mode is ResizeMode.BILINEAR else interpolate_bicubic
+        resized = kernel(nchw, size, mx=cast(MlxRuntime, mx))
+        return mx.transpose(resized, (0, 2, 3, 1))
     # Torch's antialias kernel applies width before height.
     for axis, target in ((2, size[1]), (1, size[0])):
         if values.shape[axis] == target:

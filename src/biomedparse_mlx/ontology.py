@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, fields
-from enum import StrEnum
+from functools import cache
 from importlib.resources import files
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.precision_tiers import (
     PRECISIONS as PRECISIONS,
@@ -23,12 +23,6 @@ if TYPE_CHECKING:
     import numpy as np
     from mlx.core import array
     from numpy.typing import NDArray
-
-
-class Backend(StrEnum):
-    """Execution backend recorded in outputs; only MLX on the Metal GPU exists."""
-
-    METAL = "mlx"
 
 
 NIFTI_SUFFIXES = (".nii", ".nii.gz")
@@ -78,12 +72,18 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         """Reject invalid dimensions, normalization values and sampling parameters."""
-        for field in fields(self):
-            value = getattr(self, field.name)
-            if field.type == "int" and (type(value) is not int or value < 0):
-                raise ValueError(f"{field.name} must be a nonnegative integer")
-            if field.type == "str" and (not isinstance(value, str) or not value):
-                raise ValueError(f"{field.name} must be a nonempty string")
+        strings = (
+            self.id,
+            self.source_repo,
+            self.source_revision,
+            self.checkpoint_repo,
+            self.checkpoint_revision,
+            self.checkpoint_filename,
+            self.tokenizer_repo,
+            self.tokenizer_revision,
+        )
+        if not all(isinstance(cast(object, value), str) and value for value in strings):
+            raise ValueError("Model identifier fields must be nonempty strings")
         positive = (
             self.image_size,
             self.embed_dim,
@@ -100,7 +100,8 @@ class ModelConfig:
             self.text_vocabulary,
         )
         if (
-            min(positive) < 1
+            not all(type(v) is int for v in (*positive, self.edge_queries))
+            or min(positive) < 1
             or len(self.depths) != 4
             or not all(type(d) is int and d > 0 for d in self.depths)
         ):
@@ -204,6 +205,7 @@ def parse_model_config(raw: object) -> ModelConfig:
     )
 
 
+@cache
 def model_config() -> ModelConfig:
     """Parse the single packaged model definition; fail on unknown/missing fields."""
     raw: object = json.loads(files("biomedparse_mlx.data").joinpath("model.json").read_text())
@@ -338,7 +340,7 @@ class Segmentation:
     labels: NDArray[np.uint16]
     existence_probabilities: NDArray[np.float32]
     prompts: tuple[Prompt, ...]
-    backend: Backend
+    backend: Literal["mlx"]
     # Edge-refined 3D instance split (upstream's example notebook); opt-in only.
     instances: NDArray[np.uint16] | None = None
 
@@ -355,7 +357,7 @@ class ImageSegmentation:
     probabilities: NDArray[np.float32]
     existence_probabilities: NDArray[np.float32]
     prompts: tuple[Prompt, ...]
-    backend: Backend
+    backend: Literal["mlx"]
 
 
 @dataclass(frozen=True, slots=True)

@@ -11,16 +11,17 @@ import numpy as np
 import pytest
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
+from numpy.typing import NDArray
 
-from biomedparse_mlx.dependency_types import callable_member
 from biomedparse_mlx.medmlx import MODEL, output_artifacts, run
-from biomedparse_mlx.ontology import Prompt
+from biomedparse_mlx.ontology import ModelConfig, Prompt
 from biomedparse_mlx.pipeline import instance_labels
 
 
 def test_describe_example_accepts_raw_ct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Check the published example through input and CT window selection."""
-    example = cast(dict[str, object], MODEL["example_arguments"])
+    example = MODEL.get("example_arguments")
+    assert example is not None
     monkeypatch.chdir(tmp_path)
     Path(str(example["image_path"])).touch()
 
@@ -101,7 +102,6 @@ def test_instance_labels_match_all_face_neighbor_ties() -> None:
     """Exhaust every subset of the six neighbors competing for an edge voxel."""
     import skimage.measure
     import skimage.segmentation
-    from numpy.typing import NDArray
 
     labels = np.zeros((4 * 64, 3, 3), dtype=np.uint16)
     edges = np.zeros_like(labels)
@@ -112,12 +112,10 @@ def test_instance_labels_match_all_face_neighbor_ties() -> None:
         for index, position in enumerate(neighbors):
             if subset & (1 << index):
                 labels[position] = index + 2
-    label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
-    expand = cast(
-        Callable[..., NDArray[np.int64]], callable_member(skimage.segmentation, "expand_labels")
+    components = skimage.measure.label(labels * (edges == 0), connectivity=1)
+    expected = (skimage.segmentation.expand_labels(components, distance=1) * (labels > 0)).astype(
+        np.uint16
     )
-    components = label(labels * (edges == 0), connectivity=1)
-    expected = (expand(components, distance=1) * (labels > 0)).astype(np.uint16)
     np.testing.assert_array_equal(instance_labels(labels, edges), expected, strict=True)
 
 
@@ -136,7 +134,6 @@ def test_instance_labels_crop_matches_full_array() -> None:
     """Cropping to the foreground bounding box leaves the split unchanged, borders included."""
     import skimage.measure
     import skimage.segmentation
-    from numpy.typing import NDArray
 
     labels = np.zeros((9, 10, 11), dtype=np.uint16)
     labels[0:2, 0:3, 0:3] = 1
@@ -145,12 +142,90 @@ def test_instance_labels_crop_matches_full_array() -> None:
     edges = np.zeros_like(labels)
     edges[1, 1, 1] = 1
     edges[5, 5, 6] = 1
-    label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
-    expand = cast(
-        Callable[..., NDArray[np.int64]], callable_member(skimage.segmentation, "expand_labels")
+    components = skimage.measure.label(labels * (edges == 0), connectivity=1)
+    expected = (skimage.segmentation.expand_labels(components, distance=1) * (labels > 0)).astype(
+        np.uint16
     )
-    expected = (
-        expand(label(labels * (edges == 0), connectivity=1), distance=1) * (labels > 0)
-    ).astype(np.uint16)
     np.testing.assert_array_equal(instance_labels(labels, edges), expected)
     assert not instance_labels(np.zeros_like(labels), edges).any()
+
+
+def test_uppercase_volume_suffixes_and_cached_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """load_volume, medmlx.run, and cached model_config handle uppercase suffixes cleanly."""
+    from biomedparse_mlx.ontology import model_config
+    from biomedparse_mlx.volume import load_volume
+
+    assert model_config() is model_config()
+    arr = np.zeros((3, 4, 4), dtype=np.float32)
+    npy = tmp_path / "SCAN.NPY"
+    npz = tmp_path / "SCAN.NPZ"
+    with npy.open("wb") as handle:
+        np.save(handle, arr, allow_pickle=False)
+    with npz.open("wb") as handle:
+        np.savez(handle, imgs=arr)
+    assert load_volume(npy).data.shape == (3, 4, 4)
+    assert load_volume(npz).data.shape == (3, 4, 4)
+
+    def fail_download(model_id: str) -> Path:
+        raise FileNotFoundError(model_id)
+
+    monkeypatch.setattr(import_module("medmlx_core.weights"), "weights_dir", fail_download)
+    with pytest.raises(FileNotFoundError, match="biomedparse-v2"):
+        run(image_path=str(npy), prompt="liver", output_dir=str(tmp_path / "out"))
+
+
+def test_run_rejects_nan_receipt_serialization(
+    tiny_config: ModelConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run.json refuses NaN floats rather than emitting invalid JSON."""
+    from PIL import Image
+    from tokenizers import Tokenizer, models
+
+    from biomedparse_mlx.model import build_model
+    from biomedparse_mlx.ontology import ImageSegmentation
+
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    build_model(tiny_config).save_weights(str(model_dir / "biomedparse-v2.safetensors"))
+    vocab = {f"t{i}": i for i in range(tiny_config.text_vocabulary - 1)}
+    vocab["<|endoftext|>"] = tiny_config.text_vocabulary - 1
+    vocab["liver"] = 1
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<|endoftext|>"))
+    tokenizer.save(str(model_dir / "tokenizer.json"))
+    image_path = tmp_path / "slice.png"
+    Image.fromarray(np.full((8, 8), 128, dtype=np.uint8), mode="L").save(image_path)
+
+    def fake_load_image(_path: Path) -> NDArray[np.uint8]:
+        return np.zeros((8, 8), dtype=np.uint8)
+
+    def bad_segment_image(
+        image: object,
+        prompts: tuple[Prompt, ...],
+        weights: Path,
+        tokenizer_path: Path,
+        **_kwargs: object,
+    ) -> ImageSegmentation:
+        del image, weights, tokenizer_path
+        return ImageSegmentation(
+            np.zeros((1, 8, 8), dtype=np.bool_),
+            np.zeros((1, 8, 8), dtype=np.float32),
+            np.zeros((1,), dtype=np.float32),
+            prompts,
+            "mlx",
+        )
+
+    monkeypatch.setattr("biomedparse_mlx.image2d.model_config", lambda: tiny_config)
+    monkeypatch.setattr("biomedparse_mlx.medmlx.model_config", lambda: tiny_config)
+    monkeypatch.setattr("biomedparse_mlx.image2d.load_2d_image", fake_load_image)
+    monkeypatch.setattr("biomedparse_mlx.image2d.segment_image", bad_segment_image)
+    ticks = iter((0.0, float("nan")))
+    monkeypatch.setattr("biomedparse_mlx.medmlx.perf_counter", lambda: next(ticks))
+    with pytest.raises(ValueError, match="Out of range float"):
+        run(
+            image_path=str(image_path),
+            prompt="liver",
+            weights_path=str(model_dir),
+            output_dir=str(tmp_path / "out"),
+        )

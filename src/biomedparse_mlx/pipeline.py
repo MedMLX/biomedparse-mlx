@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 
 from biomedparse_mlx.ontology import (
-    Backend,
     ModelConfig,
     Precision,
     Prompt,
@@ -127,9 +126,6 @@ def instance_labels(labels: NDArray[np.uint16], edges: NDArray[np.uint16]) -> ND
     """
     import skimage.measure
 
-    from biomedparse_mlx.dependency_types import callable_member
-
-    label = cast(Callable[..., NDArray[np.int64]], callable_member(skimage.measure, "label"))
     if not labels.any():
         return np.zeros(labels.shape, dtype=np.uint16)
     # Only voxels inside the semantic foreground survive, and expansion reaches one
@@ -144,7 +140,7 @@ def instance_labels(labels: NDArray[np.uint16], edges: NDArray[np.uint16]) -> ND
     instances = np.zeros(labels.shape, dtype=np.uint16)
     labels, edges = labels[crop], edges[crop]
     interior = labels * (edges == 0)
-    components = label(interior, connectivity=1)
+    components = skimage.measure.label(interior, connectivity=1)
     if components.max(initial=0) > np.iinfo(np.uint16).max:
         raise ValueError("Instance labels support at most 65535 components")
     # At Euclidean distance one, only face neighbors can reach a removed edge.
@@ -298,4 +294,4 @@ def segment_volume(
     instances = (
         None if edges is None else instance_labels(restored_labels, restore_labels(edges, geometry))
     )
-    return Segmentation(restored_labels, scores, prompts, Backend.METAL, instances)
+    return Segmentation(restored_labels, scores, prompts, "mlx", instances)

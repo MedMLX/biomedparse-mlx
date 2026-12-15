@@ -22,22 +22,22 @@ NON_FINITE = st.sampled_from([float("nan"), float("inf"), float("-inf")])
 
 
 @given(
-    seed=st.integers(min_value=0, max_value=2**31 - 1),
     batch=st.integers(min_value=1, max_value=3),
     height=st.integers(min_value=2, max_value=8),
     width=st.integers(min_value=2, max_value=8),
-    field=st.sampled_from(["mask_logits", "existence_logits", "edge_logits"]),
+    position=st.integers(min_value=0, max_value=191),
     bad_value=NON_FINITE,
 )
-@settings(max_examples=25, deadline=None)
+@pytest.mark.parametrize("field", ["mask_logits", "existence_logits", "edge_logits"])
+@settings(max_examples=20, deadline=None)
 @pytest.mark.metal
 @pytest.mark.usefixtures("metal_runtime")
 def test_require_finite_prediction_rejects_nonfinite_logits(
-    seed: int,
+    field: str,
     batch: int,
     height: int,
     width: int,
-    field: str,
+    position: int,
     bad_value: float,
 ) -> None:
     """Any NaN/Inf in mask, existence, or edge logits raises ValueError."""
@@ -46,27 +46,22 @@ def test_require_finite_prediction_rejects_nonfinite_logits(
     from biomedparse_mlx.model import require_finite_prediction
     from biomedparse_mlx.ontology import SlicePrediction
 
-    rng = np.random.default_rng(seed)
-    mask_np = rng.normal(size=(batch, height, width)).astype(np.float32)
-    exist_np = rng.normal(size=(batch,)).astype(np.float32)
-    edge_np = rng.normal(size=(batch, height, width)).astype(np.float32)
+    mask_np = np.linspace(-1.0, 1.0, batch * height * width, dtype=np.float32).reshape(
+        batch, height, width
+    )
+    exist_np = np.linspace(-0.5, 0.5, batch, dtype=np.float32)
+    edge_np = np.linspace(0.5, -0.5, batch * height * width, dtype=np.float32).reshape(
+        batch, height, width
+    )
     pred = SlicePrediction(mx.array(mask_np), mx.array(exist_np), mx.array(edge_np))
     require_finite_prediction(pred)
 
     if field == "existence_logits":
-        exist_np[int(rng.integers(0, batch))] = np.float32(bad_value)
+        exist_np[position % batch] = np.float32(bad_value)
     elif field == "mask_logits":
-        mask_np[
-            int(rng.integers(0, batch)),
-            int(rng.integers(0, height)),
-            int(rng.integers(0, width)),
-        ] = np.float32(bad_value)
+        mask_np.reshape(-1)[position % mask_np.size] = np.float32(bad_value)
     else:
-        edge_np[
-            int(rng.integers(0, batch)),
-            int(rng.integers(0, height)),
-            int(rng.integers(0, width)),
-        ] = np.float32(bad_value)
+        edge_np.reshape(-1)[position % edge_np.size] = np.float32(bad_value)
 
     bad_pred = SlicePrediction(mx.array(mask_np), mx.array(exist_np), mx.array(edge_np))
     with pytest.raises(ValueError, match="non-finite"):
@@ -104,7 +99,6 @@ def test_uint8_bicubic_weights_and_nearest_indices_invariants(source: int, targe
     tgt_h=st.integers(min_value=2, max_value=32),
     tgt_w=st.integers(min_value=2, max_value=32),
     constant=st.integers(min_value=0, max_value=255),
-    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 @settings(max_examples=25, deadline=None)
 @pytest.mark.metal
@@ -115,7 +109,6 @@ def test_resize_uint8_bicubic_preserves_constants_and_range(
     tgt_h: int,
     tgt_w: int,
     constant: int,
-    seed: int,
 ) -> None:
     """Uint8 bicubic resizing preserves constant planes and output bounds."""
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
@@ -127,8 +120,9 @@ def test_resize_uint8_bicubic_preserves_constants_and_range(
     assert const_out.dtype == np.uint8
     assert bool(np.all(const_out == constant))
 
-    rng = np.random.default_rng(seed)
-    rand_in = rng.integers(0, 256, size=(2, src_h, src_w, 3), dtype=np.uint8)
+    rand_in = (
+        (np.arange(2 * src_h * src_w * 3, dtype=np.int32) * 37 + constant) % 256
+    ).astype(np.uint8).reshape(2, src_h, src_w, 3)
     rand_out = resize_uint8_bicubic(rand_in, (tgt_h, tgt_w))
     arr_out = resize_uint8_bicubic_array(from_numpy(rand_in), (tgt_h, tgt_w))
     evaluate(arr_out)
@@ -234,9 +228,8 @@ def test_postprocess_threshold_continuity_and_branch_consistency(
 
 @given(
     base_temp=st.floats(min_value=1e-5, max_value=0.5, allow_nan=False, allow_infinity=False),
-    mask_threshold=st.sampled_from([0.0, 0.25, 0.5, 1.1]),
+    mask_threshold=st.floats(min_value=-0.5, max_value=1.5, allow_nan=False, allow_infinity=False),
     layer_id=st.integers(min_value=-1, max_value=8),
-    seed=st.integers(min_value=0, max_value=2**31 - 1),
 )
 @settings(max_examples=25, deadline=None)
 @pytest.mark.metal
@@ -245,7 +238,6 @@ def test_decoder_softmax_max_shift_and_ineligible_guard(
     base_temp: float,
     mask_threshold: float,
     layer_id: int,
-    seed: int,
 ) -> None:
     """Property: BoltzFormer.prediction_heads stays finite when 1/temp > 88.7 or all ineligible."""
     import mlx.core as mx
@@ -272,10 +264,17 @@ def test_decoder_softmax_max_shift_and_ineligible_guard(
         mask_threshold=mask_threshold,
     )
     decoder = BoltzFormer(cfg)
-    rng = np.random.default_rng(seed)
-    output = mx.array(rng.normal(size=(2, cfg.queries, cfg.hidden_dim)).astype(np.float32))
-    mask_features = mx.array(rng.normal(size=(1, 8, 8, cfg.hidden_dim)).astype(np.float32))
-    mx.random.seed(seed % 1000)
+    output = mx.array(
+        np.sin(np.arange(2 * cfg.queries * cfg.hidden_dim, dtype=np.float32)).reshape(
+            2, cfg.queries, cfg.hidden_dim
+        )
+    )
+    mask_features = mx.array(
+        np.cos(np.arange(8 * 8 * cfg.hidden_dim, dtype=np.float32)).reshape(
+            1, 8, 8, cfg.hidden_dim
+        )
+    )
+    mx.random.seed(0)
     masks, disallowed = decoder.prediction_heads(
         output, mask_features, (4, 4), layer_id, prompts=2
     )
@@ -286,36 +285,35 @@ def test_decoder_softmax_max_shift_and_ineligible_guard(
 
 
 @given(
-    modality=st.sampled_from([Modality.CT, Modality.OTHER]),
-    ct_site=st.sampled_from(sorted(CT_WINDOWS)),
+    low=st.floats(min_value=1.0, max_value=50.0, allow_nan=False, allow_infinity=False),
+    span=st.floats(min_value=1.0, max_value=150.0, allow_nan=False, allow_infinity=False),
     axis=st.integers(min_value=0, max_value=2),
-    seed=st.integers(min_value=0, max_value=2**31 - 1),
-    constant_slice=st.booleans(),
 )
-@settings(max_examples=30, deadline=None)
+@pytest.mark.parametrize(
+    ("modality", "ct_site"),
+    [(Modality.CT, site) for site in sorted(CT_WINDOWS)] + [(Modality.OTHER, None)],
+)
+@settings(max_examples=15, deadline=None)
 def test_preprocessing_nan_constant_guards_and_volume_parity(
     modality: Modality,
-    ct_site: str,
+    ct_site: str | None,
+    low: float,
+    span: float,
     axis: int,
-    seed: int,
-    constant_slice: bool,
 ) -> None:
     """Property: NaN/constant slices raise ValueError; 3D volume norm matches 2D slices."""
-    site = ct_site if modality is Modality.CT else None
-    rng = np.random.default_rng(seed)
-    vol = rng.uniform(1.0, 200.0, size=(3, 6, 7)).astype(np.float32)
+    vol = np.linspace(low, low + span, 3 * 6 * 7, dtype=np.float32).reshape(3, 6, 7)
 
-    if constant_slice:
-        const = np.full((6, 7), 42.0, dtype=np.float32)
-        with pytest.raises(ValueError, match="no intensity range"):
-            normalize_intensity_slice(const, modality=modality, ct_site=site)
-    else:
-        nan_slice = vol[0].copy()
-        nan_slice[0, 0] = np.nan
-        with pytest.raises(ValueError, match="no intensity range"):
-            normalize_intensity_slice(nan_slice, modality=modality, ct_site=site)
+    const = np.full((6, 7), low, dtype=np.float32)
+    with pytest.raises(ValueError, match="no intensity range"):
+        normalize_intensity_slice(const, modality=modality, ct_site=ct_site)
 
-    actual = normalize_volume_slices(vol, axis, modality=modality, ct_site=site)
+    nan_slice = vol[0].copy()
+    nan_slice[0, 0] = np.nan
+    with pytest.raises(ValueError, match="no intensity range"):
+        normalize_intensity_slice(nan_slice, modality=modality, ct_site=ct_site)
+
+    actual = normalize_volume_slices(vol, axis, modality=modality, ct_site=ct_site)
     assert actual.dtype == np.float32
     assert actual.shape == vol.shape
     assert bool(np.all(np.isfinite(actual)))
@@ -325,5 +323,5 @@ def test_preprocessing_nan_constant_guards_and_volume_parity(
     moved_in = np.moveaxis(vol, axis, 0)
     moved_out = np.moveaxis(actual, axis, 0)
     for i in range(moved_in.shape[0]):
-        expected_slice = normalize_intensity_slice(moved_in[i], modality=modality, ct_site=site)
+        expected_slice = normalize_intensity_slice(moved_in[i], modality=modality, ct_site=ct_site)
         np.testing.assert_allclose(moved_out[i], expected_slice, atol=1e-6, rtol=1e-6)

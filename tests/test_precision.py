@@ -222,12 +222,10 @@ def test_run_records_precision_in_details_and_receipt(
 ) -> None:
     """medmlx.run passes precision through segment_image and records it in details/run.json."""
     import json
-    from collections.abc import Callable
 
     from PIL import Image
     from tokenizers import Tokenizer, models
 
-    from biomedparse_mlx.dependency_types import callable_member
     from biomedparse_mlx.model import build_model
 
     model_dir = tmp_path / "weights"
@@ -237,9 +235,7 @@ def test_run_records_precision_in_details_and_receipt(
     vocab["<|endoftext|>"] = tiny_config.text_vocabulary - 1
     vocab["liver"] = 1
     tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<|endoftext|>"))
-    cast(Callable[[str], None], callable_member(tokenizer, "save"))(
-        str(model_dir / "tokenizer.json")
-    )
+    tokenizer.save(str(model_dir / "tokenizer.json"))
     image_path = tmp_path / "slice.png"
     Image.fromarray(np.full((16, 16), 128, dtype=np.uint8), mode="L").save(image_path)
     monkeypatch.setattr("biomedparse_mlx.image2d.model_config", lambda: tiny_config)

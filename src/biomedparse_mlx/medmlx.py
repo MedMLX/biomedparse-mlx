@@ -9,6 +9,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Literal, cast
 
 # MedMLX resolves path annotations at runtime when parsing CLI arguments.
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.files import PathLike
 
 from biomedparse_mlx.ontology import (
@@ -25,7 +26,9 @@ from biomedparse_mlx.ontology import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import numpy as np
     from medmlx_core.outputs import Artifact, OutputLabel
+    from numpy.typing import NDArray
 
     from biomedparse_mlx.preprocessing import Modality
 
@@ -33,7 +36,7 @@ type ModalityName = Literal["ct", "other"]
 type CtSite = Literal["abdomen", "lung", "pelvis", "liver", "colon", "pancreas"]
 
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": model_config().id,
     "label": "BioMedParse v2",
     "task": "segmentation",
@@ -148,6 +151,155 @@ def output_artifacts(
     return result
 
 
+def _build_prompts(prompt: str | list[str], labels: list[int] | None) -> tuple[Prompt, ...]:
+    """Validate prompt texts and optional label IDs before inference."""
+    from medmlx_core.errors import InvalidInputError
+
+    texts = _prompt_texts(prompt)
+    if labels is not None and (
+        not isinstance(cast(object, labels), list) or len(labels) != len(texts)
+    ):
+        raise InvalidInputError("labels must be a list with one label per prompt")
+    ids = list(range(1, len(texts) + 1)) if labels is None else labels
+    try:
+        prompts = tuple(Prompt(label, text) for label, text in zip(ids, texts, strict=True))
+    except ValueError as error:
+        raise InvalidInputError(str(error)) from error
+    if len({item.label for item in prompts}) != len(prompts):
+        raise InvalidInputError("labels must be distinct")
+    return prompts
+
+
+def _run_2d(
+    source: Path,
+    prompts: tuple[Prompt, ...],
+    weights: Path,
+    tokenizer: Path,
+    *,
+    existence_threshold: float,
+    slice_batch_size: int,
+    seed: int,
+    prompt_batch_size: int | None,
+    precision: Precision,
+    windowing: tuple[Modality, str | None] | None,
+    started: float,
+) -> tuple[dict[str, NDArray[np.generic]], RunReceipt, dict[str, Callable[[Path], None]]]:
+    """Execute the 2D image/DICOM inference branch and prepare outputs."""
+    import numpy as np
+
+    from biomedparse_mlx.image2d import load_2d_image, load_dicom_slice, segment_image
+
+    if windowing is not None:
+        image = load_dicom_slice(source, modality=windowing[0], ct_site=windowing[1])
+    else:
+        image = load_2d_image(source)
+    image_result = segment_image(
+        image,
+        prompts,
+        weights,
+        tokenizer,
+        existence_threshold=existence_threshold,
+        seed=seed,
+        prompt_batch_size=prompt_batch_size,
+        precision=precision,
+    )
+    arrays: dict[str, NDArray[np.generic]] = {
+        "masks": image_result.masks,
+        "probabilities": image_result.probabilities,
+        "existence": image_result.existence_probabilities,
+        "prompts": np.array([p.text for p in prompts]),
+    }
+    cfg = model_config()
+    receipt = RunReceipt(
+        cfg.id,
+        cfg.source_revision,
+        prompts,
+        image_result.backend,
+        precision,
+        image_result.masks.shape,
+        slice_batch_size,
+        seed,
+        existence_threshold,
+        perf_counter() - started,
+        prompt_batch_size=prompt_batch_size,
+    )
+    return arrays, receipt, {}
+
+
+def _run_3d(
+    source: Path,
+    prompts: tuple[Prompt, ...],
+    weights: Path,
+    tokenizer: Path,
+    *,
+    slice_batch_size: int,
+    prompt_batch_size: int | None,
+    existence_threshold: float,
+    seed: int,
+    instance_segmentation: bool,
+    write_instances: bool,
+    precision: Precision,
+    windowing: tuple[Modality, str | None] | None,
+    started: float,
+) -> tuple[dict[str, NDArray[np.generic]], RunReceipt, dict[str, Callable[[Path], None]]]:
+    """Execute the 3D NIfTI/NPZ/NPY inference branch and prepare outputs."""
+    import numpy as np
+    from medmlx_core.volumes import write_volume
+
+    from biomedparse_mlx.pipeline import segment_volume
+    from biomedparse_mlx.volume import load_nifti_volume, load_volume, volume_geometry
+
+    if windowing is not None:
+        volume, affine = load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
+    else:
+        volume, affine = load_volume(source), None
+    result = segment_volume(
+        volume,
+        prompts,
+        weights,
+        tokenizer,
+        slice_batch_size=slice_batch_size,
+        prompt_batch_size=prompt_batch_size,
+        existence_threshold=existence_threshold,
+        seed=seed,
+        instance_segmentation=instance_segmentation,
+        precision=precision,
+    )
+    arrays: dict[str, NDArray[np.generic]] = {
+        "segs": result.labels,
+        "existence": result.existence_probabilities,
+    }
+    if result.instances is not None:
+        arrays["instances"] = result.instances
+    cfg = model_config()
+    receipt = RunReceipt(
+        cfg.id,
+        cfg.source_revision,
+        prompts,
+        result.backend,
+        precision,
+        result.labels.shape,
+        slice_batch_size,
+        seed,
+        existence_threshold,
+        perf_counter() - started,
+        instance_segmentation,
+        prompt_batch_size=prompt_batch_size,
+        slice_axis=volume_geometry(volume).axis,
+    )
+    nifti: dict[str, Callable[[Path], None]] = {}
+    if affine is not None:
+        grid = affine
+        labels_map = result.labels
+        nifti["mask_nifti"] = lambda path: write_volume(path, labels_map, grid, dtype=np.uint16)
+        if write_instances and result.instances is not None:
+            instances = result.instances
+            nifti["instances_nifti"] = lambda path: write_volume(
+                path, instances, grid, dtype=np.uint16
+            )
+    return arrays, receipt, nifti
+
+
 def run(
     *,
     image_path: PathLike,
@@ -256,18 +408,7 @@ def run(
         raise InvalidInputError("seed must be a non-negative integer")
     if type(existence_threshold) not in (int, float) or not 0 <= existence_threshold <= 1:
         raise InvalidInputError("existence_threshold must be a number in [0, 1]")
-    texts = _prompt_texts(prompt)
-    if labels is not None and (
-        not isinstance(cast(object, labels), list) or len(labels) != len(texts)
-    ):
-        raise InvalidInputError("labels must be a list with one label per prompt")
-    ids = list(range(1, len(texts) + 1)) if labels is None else labels
-    try:
-        prompts = tuple(Prompt(label, text) for label, text in zip(ids, texts, strict=True))
-    except ValueError as error:
-        raise InvalidInputError(str(error)) from error
-    if len({item.label for item in prompts}) != len(prompts):
-        raise InvalidInputError("labels must be distinct")
+    prompts = _build_prompts(prompt, labels)
 
     source = input_file("image_path", image_path).resolve()
     name = source.name.lower()
@@ -278,7 +419,7 @@ def run(
     write_instances = is_nifti and instance_segmentation
     if (modality is not None or ct_site is not None) and not (is_nifti or is_dicom):
         raise InvalidInputError("modality/ct_site only apply to raw NIfTI or DICOM input")
-    if not (is_nifti or is_2d) and source.suffix not in (".npy", ".npz"):
+    if not (is_nifti or is_2d) and suffix not in (".npy", ".npz"):
         raise InvalidInputError("Input must be .npy, .npz, .nii[.gz], or a 2D image/DICOM file")
     if instance_segmentation and is_2d:
         raise InvalidInputError("instance_segmentation only applies to volume (non-2D) input")
@@ -292,60 +433,35 @@ def run(
     # Every possible file is reserved, so a rerun cannot leave stale NIfTI outputs.
     assets = () if weights_path is None else _assets(weights_path)
     targets = output_targets(output_dir, files, overwrite=overwrite, inputs=[source, *assets])
+    if weights_path is None:
+        from medmlx_core.runtime import import_mlx
+
+        from biomedparse_mlx.precision import request_precision
+
+        request_precision(parsed_precision)
+        import_mlx()
     weights, tokenizer = assets or _assets(None)
 
     import numpy as np
 
     started = perf_counter()
     if is_2d:
-        from biomedparse_mlx.image2d import load_2d_image, load_dicom_slice, segment_image
-
-        if windowing is not None:
-            image = load_dicom_slice(source, modality=windowing[0], ct_site=windowing[1])
-        else:
-            image = load_2d_image(source)
-        image_result = segment_image(
-            image,
+        arrays, receipt, nifti = _run_2d(
+            source,
             prompts,
             weights,
             tokenizer,
             existence_threshold=existence_threshold,
+            slice_batch_size=slice_batch_size,
             seed=seed,
             prompt_batch_size=prompt_batch_size,
             precision=parsed_precision,
+            windowing=windowing,
+            started=started,
         )
-        arrays = {
-            "masks": image_result.masks,
-            "probabilities": image_result.probabilities,
-            "existence": image_result.existence_probabilities,
-            "prompts": np.array([p.text for p in prompts]),
-        }
-        receipt = RunReceipt(
-            model_config().id,
-            model_config().source_revision,
-            prompts,
-            image_result.backend.value,
-            parsed_precision,
-            image_result.masks.shape,
-            slice_batch_size,
-            seed,
-            existence_threshold,
-            perf_counter() - started,
-            prompt_batch_size=prompt_batch_size,
-        )
-        nifti: dict[str, Callable[[Path], None]] = {}
     else:
-        from medmlx_core.volumes import write_volume
-
-        from biomedparse_mlx.pipeline import segment_volume
-        from biomedparse_mlx.volume import load_nifti_volume, load_volume, volume_geometry
-
-        if windowing is not None:
-            volume, affine = load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
-        else:
-            volume, affine = load_volume(source), None
-        result = segment_volume(
-            volume,
+        arrays, receipt, nifti = _run_3d(
+            source,
             prompts,
             weights,
             tokenizer,
@@ -354,41 +470,18 @@ def run(
             existence_threshold=existence_threshold,
             seed=seed,
             instance_segmentation=instance_segmentation,
+            write_instances=write_instances,
             precision=parsed_precision,
+            windowing=windowing,
+            started=started,
         )
-        arrays = {"segs": result.labels, "existence": result.existence_probabilities}
-        if result.instances is not None:
-            arrays["instances"] = result.instances
-        receipt = RunReceipt(
-            model_config().id,
-            model_config().source_revision,
-            prompts,
-            result.backend.value,
-            parsed_precision,
-            result.labels.shape,
-            slice_batch_size,
-            seed,
-            existence_threshold,
-            perf_counter() - started,
-            instance_segmentation,
-            prompt_batch_size=prompt_batch_size,
-            slice_axis=volume_geometry(volume).axis,
-        )
-        nifti = {}
-        if affine is not None:
-            grid = affine
-            labels_map = result.labels
-            nifti["mask_nifti"] = lambda path: write_volume(path, labels_map, grid, dtype=np.uint16)
-            if write_instances and result.instances is not None:
-                instances = result.instances
-                nifti["instances_nifti"] = lambda path: write_volume(
-                    path, instances, grid, dtype=np.uint16
-                )
     details = asdict(receipt)
     details["weights_revision"] = weights_revision(weights.parent)
     writes: dict[Path, Callable[[Path], object]] = {
         targets["mask"]: lambda path: np.savez_compressed(path, allow_pickle=False, **arrays),
-        targets["metadata"]: lambda path: path.write_text(json.dumps(details, indent=2) + "\n"),
+        targets["metadata"]: lambda path: path.write_text(
+            json.dumps(details, indent=2, allow_nan=False) + "\n"
+        ),
     }
     writes.update({targets[role]: write for role, write in nifti.items()})
     written = {"mask", "metadata", *nifti}

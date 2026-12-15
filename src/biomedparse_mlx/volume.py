@@ -25,9 +25,10 @@ def load_volume(path: Path) -> Volume:
     """
     if not path.is_file():
         raise FileNotFoundError(f"Input volume not found: {path}")
-    if path.suffix == ".npy":
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
         return Volume(np.load(path, mmap_mode="r", allow_pickle=False))
-    if path.suffix == ".npz":
+    if suffix == ".npz":
         with np.load(path, allow_pickle=False) as archive:
             # Read only numeric imgs; upstream's pickled text_prompts are not loaded.
             if "imgs" not in archive:

@@ -101,7 +101,8 @@ def depthwise_conv(values: mx.array, weight: mx.array) -> mx.array:
 
     Args:
         values: Float32 NHWC features.
-        weight: Float32 ``(C, K, K, 1)`` filter with odd ``K``, as ``nn.Conv2d`` stores it.
+        weight: Float32 ``(C, K, K, 1)`` filter with odd ``K`` in ``[1, 21]``, as
+            ``nn.Conv2d`` stores it.
 
     Returns:
         The NHWC result, bit-identical to ``mx.conv2d(values, weight,
@@ -111,11 +112,18 @@ def depthwise_conv(values: mx.array, weight: mx.array) -> mx.array:
         ValueError: Shapes or dtypes are outside that contract, or the element
             count exceeds the kernel's 32-bit indexing.
     """
+    if values.ndim != 4 or weight.ndim != 4:
+        raise ValueError(
+            "Depthwise convolution requires float32 NHWC values and odd square filters"
+        )
     batch, height, width, channels = values.shape
     size = weight.shape[1]
     if (
         values.dtype != mx.float32
         or weight.dtype != mx.float32
+        or min(batch, height, width, channels) < 1
+        or size < 1
+        or size >= 23
         or weight.shape != (channels, size, size, 1)
         or size % 2 == 0
         or values.size >= 2**31

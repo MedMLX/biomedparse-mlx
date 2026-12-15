@@ -9,16 +9,8 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 import numpy as np
 from numpy.typing import NDArray
 
-from biomedparse_mlx.dependency_types import callable_member
-
 if TYPE_CHECKING:
     from torch import Generator, Tensor
-
-
-class TorchArrayFactory(Protocol):
-    def __call__(self, ndarray: NDArray[np.generic]) -> Tensor:
-        """Create a Torch tensor from a NumPy array."""
-        ...
 
 
 class TorchResize(Protocol):
@@ -48,9 +40,13 @@ class TorchCheckpointLoader(Protocol):
         ...
 
 
-class TorchManualSeed(Protocol):
-    def __call__(self, seed: int) -> Generator:
+class TorchModule(Protocol):
+    def manual_seed(self, seed: int) -> Generator:
         """Set the Torch random seed and return its generator."""
+        ...
+
+    def from_numpy(self, ndarray: NDArray[np.generic]) -> Tensor:
+        """Create a Torch tensor from a NumPy array."""
         ...
 
 
@@ -58,16 +54,14 @@ def manual_seed(seed: int) -> None:
     """Set the optional Torch oracle random seed."""
     import torch
 
-    seed_runtime = cast(TorchManualSeed, callable_member(torch, "manual_seed"))
-    seed_runtime(seed)
+    cast(TorchModule, torch).manual_seed(seed)
 
 
 def from_numpy(values: NDArray[np.generic]) -> Tensor:
     """Convert a NumPy array to a Torch tensor for oracle comparisons."""
     import torch
 
-    factory = cast(TorchArrayFactory, callable_member(torch, "from_numpy"))
-    return factory(values)
+    return cast(TorchModule, torch).from_numpy(values)
 
 
 def interpolate(

@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol, cast
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from biomedparse_mlx.dependency_types import callable_member
 from biomedparse_mlx.layers import Attention
 from biomedparse_mlx.mlx_types import evaluate, from_numpy
 from biomedparse_mlx.ontology import ModelConfig, Prompt, PromptFeatures
@@ -92,40 +89,6 @@ class LanguageEncoder(nn.Module):
         return self.encoder_transformer(token_ids) @ self.lang_proj
 
 
-class TokenEncoding(Protocol):
-    """Tokenizer output for one prompt: token IDs plus the active-position mask."""
-
-    @property
-    def ids(self) -> list[int]:
-        """Return the tokenizer-produced token IDs."""
-        ...
-
-    @property
-    def attention_mask(self) -> list[int]:
-        """Return token positions marked active by the tokenizer."""
-        ...
-
-
-class LocalTokenizer(Protocol):
-    """Structural subset of ``tokenizers.Tokenizer`` used for local CLIP vocabularies."""
-
-    def token_to_id(self, token: str) -> int | None:
-        """Return a token ID, or None when the vocabulary lacks it."""
-        ...
-
-    def enable_truncation(self, max_length: int) -> None:
-        """Limit encoded sequences to the requested maximum length."""
-        ...
-
-    def enable_padding(self, *, length: int, pad_id: int, pad_token: str) -> None:
-        """Pad encoded sequences to the specified length and token."""
-        ...
-
-    def encode_batch(self, input: list[str]) -> list[TokenEncoding]:
-        """Encode a batch of text prompts."""
-        ...
-
-
 def tokenize(
     prompts: tuple[Prompt, ...], tokenizer_path: Path, config: ModelConfig
 ) -> tuple[
@@ -149,9 +112,7 @@ def tokenize(
 
     if not tokenizer_path.is_file():
         raise FileNotFoundError(f"Local CLIP tokenizer.json not found: {tokenizer_path}")
-    # tokenizers 0.22 leaves its Rust factory return type unannotated.
-    load_tokenizer = cast(Callable[[str], LocalTokenizer], callable_member(Tokenizer, "from_file"))
-    tokenizer = load_tokenizer(str(tokenizer_path))
+    tokenizer = Tokenizer.from_file(str(tokenizer_path))
     eos = tokenizer.token_to_id("<|endoftext|>")
     if eos is None or eos != config.text_vocabulary - 1:
         raise ValueError("Tokenizer vocabulary does not match BioMedParse's CLIP encoder")

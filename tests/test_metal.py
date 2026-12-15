@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 import numpy as np
 import pytest
+from medmlx_core.typing import MlxRuntime
 
-from biomedparse_mlx.dependency_types import callable_member
 from biomedparse_mlx.ontology import ModelConfig
 from tests.real_images import ct_crop, liver_labels, xray
 from tests.torch_types import from_numpy, interpolate, numpy_float
@@ -104,12 +104,7 @@ def test_strict_loader_rejects_other_formats_and_missing_tensors(
     parameters = dict(flatten_parameters(model.parameters()))
     parameters.pop("pixel_mean")
 
-    class Writer(Protocol):
-        def __call__(self, path: str, arrays: dict[str, mx.array]) -> None:
-            """Write a named MLX tensor mapping as safetensors."""
-            ...
-
-    cast(Writer, callable_member(mx, "save_safetensors"))(str(weights), parameters)
+    cast(MlxRuntime, mx).save_safetensors(str(weights), parameters)
     with pytest.raises(AssetNotReadyError):
         load_network(weights, tiny_config)
 
@@ -263,3 +258,29 @@ def test_inference_rejects_nonfinite_model_outputs(
                 Volume(ct_crop()), prompts,
                 Path("unused"), Path("unused"), config=config, slice_batch_size=1,
             )
+
+
+def test_depthwise_and_resize_reject_invalid_shapes_and_bounds() -> None:
+    """depthwise_conv and resize validate dimensionality, positive sizes, and tile memory."""
+    import mlx.core as mx
+
+    from biomedparse_mlx.depthwise import depthwise_conv
+    from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic
+
+    valid = mx.zeros((1, 4, 4, 4), dtype=mx.float32)
+    with pytest.raises(ValueError, match="Depthwise convolution"):
+        depthwise_conv(mx.zeros((4, 4, 4), dtype=mx.float32), mx.zeros((4, 3, 3, 1)))
+    with pytest.raises(ValueError, match="Depthwise convolution"):
+        depthwise_conv(mx.zeros((1, 0, 4, 4), dtype=mx.float32), mx.zeros((4, 3, 3, 1)))
+    with pytest.raises(ValueError, match="Depthwise convolution"):
+        depthwise_conv(valid, mx.zeros((4, 23, 23, 1), dtype=mx.float32))
+    with pytest.raises(ValueError, match="Depthwise convolution"):
+        depthwise_conv(valid, mx.zeros((4, 3), dtype=mx.float32))
+    assert (
+        resize(valid, (4, 4), ResizeMode.BILINEAR) is valid
+    )  # no-op shape guard before negative test
+
+    with pytest.raises(ValueError, match="positive output dimensions"):
+        resize(mx.zeros((1, 0, 4, 3), dtype=mx.float32), (4, 4), ResizeMode.BILINEAR)
+    with pytest.raises(ValueError, match="positive size"):
+        resize_uint8_bicubic(np.zeros((1, 0, 4, 3), dtype=np.uint8), (4, 4))
