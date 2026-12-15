@@ -14,7 +14,7 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 
 <a href="https://medmlx.org/models/biomedparse-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/biomedparse-mlx/main/docs/example-abdomen.png" alt="Abdominal CT segmented from four text prompts: liver, spleen and both kidneys" width="100%"></a>
 
-<sub>Abdominal CT derived from AMOS22 (Ji et al., NeurIPS 2022), shared under CC BY-SA 4.0.</sub>
+<sub>Four text prompts label the liver, spleen and both kidneys on [AMOS22](https://doi.org/10.5281/zenodo.7262581) CT (Ji et al., 2022). Image shared under CC BY-SA 4.0.</sub>
 
 [Model guide](https://medmlx.org/models/biomedparse-mlx/) · [Weights](https://huggingface.co/MedMLX/biomedparse-v2-mlx) · [Original model](https://github.com/microsoft/BiomedParse)
 
@@ -35,6 +35,8 @@ uv venv --python 3.13
 source .venv/bin/activate
 uv pip install "biomedparse-mlx>=0.3.1"
 ```
+
+The `precision` argument and the `slice_axis` field in `run.json` require the [development version](https://github.com/MedMLX/biomedparse-mlx/tree/dev).
 
 ## Run
 
