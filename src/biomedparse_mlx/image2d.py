@@ -30,6 +30,8 @@ from biomedparse_mlx.volume import square_padding
 if TYPE_CHECKING:
     import mlx.core as mx
 
+    from biomedparse_mlx.model import BioMedParse
+
 
 def load_2d_image(path: Path) -> NDArray[np.uint8]:
     """Upstream's ``inference_2d.py`` ``main()``: L stays grayscale; RGB/RGBA/P become RGB.
@@ -127,6 +129,7 @@ def segment_image(
     prompt_batch_size: int | None = None,
     config: ModelConfig | None = None,
     precision: Precision = "source-fp32",
+    network: BioMedParse | None = None,
 ) -> ImageSegmentation:
     """Port of upstream's ``predict_image``: existence-gated per-prompt probability
     maps on the original image size. Upstream applies no slice NMS or class merge
@@ -140,7 +143,9 @@ def segment_image(
     ``probabilities > 0.5``, and ``probabilities`` and ``existence_probabilities``
     are float32 with shapes ``(prompts, H, W)`` and ``(prompts,)``.
     ``prompt_batch_size`` is None or a positive maximum number of prompts per
-    decoder group; output arrays still cover all prompts.
+    decoder group; output arrays still cover all prompts. ``network`` is a network
+    already loaded with ``load_network`` for ``precision``, reused instead of
+    reading ``weights_path``.
 
     Raises:
         ValueError: Invalid threshold, seed, prompt batch size, prompts, image
@@ -171,7 +176,11 @@ def segment_image(
     mx = import_mlx()
     check_matmul_precision(parsed_precision)
     config = model_config() if config is None else config
-    model = load_network(weights_path, config, precision=parsed_precision)
+    model = (
+        load_network(weights_path, config, precision=parsed_precision)
+        if network is None
+        else network
+    )
     features = encode_prompts(
         model.sem_seg_head.predictor.language_encoder, prompts, tokenizer_path, config
     )

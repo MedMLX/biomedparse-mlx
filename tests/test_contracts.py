@@ -13,7 +13,7 @@ from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from numpy.typing import NDArray
 
-from biomedparse_mlx.medmlx import MODEL, output_artifacts, run
+from biomedparse_mlx.medmlx import MODEL, load_model, output_artifacts, run
 from biomedparse_mlx.ontology import ModelConfig, Prompt
 from biomedparse_mlx.pipeline import instance_labels
 
@@ -229,3 +229,54 @@ def test_run_rejects_nan_receipt_serialization(
             weights_path=str(model_dir),
             output_dir=str(tmp_path / "out"),
         )
+
+
+@pytest.mark.metal
+@pytest.mark.usefixtures("metal_runtime")
+def test_loaded_model_matches_one_shot_runs(
+    tiny_config: ModelConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loaded model reproduces one-shot outputs for a 2D image and a volume; closed, it raises."""
+    from PIL import Image
+    from tokenizers import Tokenizer, models
+
+    from biomedparse_mlx.model import build_model
+
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    build_model(tiny_config).save_weights(str(model_dir / "biomedparse-v2.safetensors"))
+    vocab = {f"t{i}": i for i in range(tiny_config.text_vocabulary - 1)}
+    vocab["<|endoftext|>"] = tiny_config.text_vocabulary - 1
+    vocab["liver"] = 1
+    Tokenizer(models.WordLevel(vocab, unk_token="<|endoftext|>")).save(
+        str(model_dir / "tokenizer.json")
+    )
+    for module in ("image2d", "pipeline", "medmlx"):
+        monkeypatch.setattr(f"biomedparse_mlx.{module}.model_config", lambda: tiny_config)
+    image = tmp_path / "slice.png"
+    Image.fromarray(np.full((16, 16), 128, dtype=np.uint8), mode="L").save(image)
+    volume = tmp_path / "volume.npy"
+    np.save(volume, np.random.default_rng(0).integers(0, 256, (3, 16, 16), dtype=np.uint8))
+    inputs = (image, volume)
+
+    with load_model(weights_path=model_dir) as model:
+        loaded = [
+            model.run(image_path=path, prompt="liver", output_dir=tmp_path / f"loaded{index}")
+            for index, path in enumerate(inputs)
+        ]
+    with pytest.raises(RuntimeError, match="closed"):
+        model.run(image_path=image, prompt="liver", output_dir=tmp_path / "closed")
+    for index, (path, result) in enumerate(zip(inputs, loaded, strict=True)):
+        single = run(
+            image_path=path,
+            prompt="liver",
+            weights_path=model_dir,
+            output_dir=tmp_path / f"single{index}",
+        )
+        with (
+            np.load(cast(dict[str, dict[str, str]], result)["outputs"]["mask"]) as got,
+            np.load(cast(dict[str, dict[str, str]], single)["outputs"]["mask"]) as want,
+        ):
+            assert got.files == want.files
+            for name in want.files:
+                np.testing.assert_array_equal(got[name], want[name])

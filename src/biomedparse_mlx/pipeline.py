@@ -23,6 +23,8 @@ from biomedparse_mlx.volume import neighboring_batch, restore_labels, volume_geo
 if TYPE_CHECKING:
     import mlx.core as mx
 
+    from biomedparse_mlx.model import BioMedParse
+
 
 def postprocess(
     masks: mx.array,
@@ -176,6 +178,7 @@ def segment_volume(
     config: ModelConfig | None = None,
     instance_segmentation: bool = False,
     precision: Precision = "source-fp32",
+    network: BioMedParse | None = None,
 ) -> Segmentation:
     """Run the native model in bounded slice batches, preserving caller array geometry.
 
@@ -202,6 +205,8 @@ def segment_volume(
             instance split (``instance_labels``): the predicted edge channel is
             postprocessed the same way as the mask channel, then used to separate
             touching same-class instances before a 3D face-connected-component split.
+        network: A network already loaded with ``load_network`` for ``precision``,
+            reused instead of reading ``weights_path``.
 
     Returns:
         A ``Segmentation`` whose ``labels`` has the input array's shape (uint16) and
@@ -245,7 +250,11 @@ def segment_volume(
     config = model_config() if config is None else config
     if instance_segmentation and config.edge_queries < 1:
         raise ValueError("instance_segmentation requires a model with edge_queries >= 1")
-    model = load_network(weights_path, config, precision=parsed_precision)
+    model = (
+        load_network(weights_path, config, precision=parsed_precision)
+        if network is None
+        else network
+    )
     features = encode_prompts(
         model.sem_seg_head.predictor.language_encoder, prompts, tokenizer_path, config
     )

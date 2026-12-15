@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal, cast
@@ -28,8 +28,10 @@ if TYPE_CHECKING:
 
     import numpy as np
     from medmlx_core.outputs import Artifact, OutputLabel
+    from medmlx_core.typing import MlxRuntime
     from numpy.typing import NDArray
 
+    from biomedparse_mlx.model import BioMedParse
     from biomedparse_mlx.preprocessing import Modality
 
 type ModalityName = Literal["ct", "other"]
@@ -41,6 +43,7 @@ MODEL: ModelDeclaration = {
     "label": "BioMedParse v2",
     "task": "segmentation",
     "run": "biomedparse_mlx.medmlx:run",
+    "cohort": "biomedparse_mlx.medmlx:load_model",
     # Measured MLX peak for four prompts on a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 3.9,
     "summary": "Text-guided 3D segmentation with native MLX and slice existence classification.",
@@ -183,6 +186,7 @@ def _run_2d(
     precision: Precision,
     windowing: tuple[Modality, str | None] | None,
     started: float,
+    network: BioMedParse | None = None,
 ) -> tuple[dict[str, NDArray[np.generic]], RunReceipt, dict[str, Callable[[Path], None]]]:
     """Execute the 2D image/DICOM inference branch and prepare outputs."""
     import numpy as np
@@ -202,6 +206,7 @@ def _run_2d(
         seed=seed,
         prompt_batch_size=prompt_batch_size,
         precision=precision,
+        network=network,
     )
     arrays: dict[str, NDArray[np.generic]] = {
         "masks": image_result.masks,
@@ -241,6 +246,7 @@ def _run_3d(
     precision: Precision,
     windowing: tuple[Modality, str | None] | None,
     started: float,
+    network: BioMedParse | None = None,
 ) -> tuple[dict[str, NDArray[np.generic]], RunReceipt, dict[str, Callable[[Path], None]]]:
     """Execute the 3D NIfTI/NPZ/NPY inference branch and prepare outputs."""
     import numpy as np
@@ -264,6 +270,7 @@ def _run_3d(
         seed=seed,
         instance_segmentation=instance_segmentation,
         precision=precision,
+        network=network,
     )
     arrays: dict[str, NDArray[np.generic]] = {
         "segs": result.labels,
@@ -327,7 +334,8 @@ def run(
     run upstream's separate 2D inference path (per-prompt overlapping masks, no
     cross-prompt merge); ``.dcm`` additionally requires ``modality``/``ct_site``.
     ``instance_segmentation`` opts into upstream's example-notebook edge-refined
-    instance split for volume (non-2D) input only.
+    instance split for volume (non-2D) input only. To segment several inputs with one
+    loaded model, use :func:`load_model`.
 
     Args:
         image_path: Input volume or image (see above).
@@ -389,12 +397,213 @@ def run(
             modality/ct_site/instance options do not fit, or an argument is invalid.
         AssetNotReadyError: The model folder is missing or lacks a file.
     """
-    from medmlx_core.errors import InvalidInputError
-    from medmlx_core.files import input_file, output_targets, publish
+    from medmlx_core.files import output_targets
     from medmlx_core.weights import weights_revision
 
     # Check every argument before downloading weights or loading MLX.
     parsed_precision = parse_precision(precision)
+    case = _check_case(
+        image_path=image_path,
+        prompt=prompt,
+        labels=labels,
+        slice_batch_size=slice_batch_size,
+        prompt_batch_size=prompt_batch_size,
+        existence_threshold=existence_threshold,
+        seed=seed,
+        modality=modality,
+        ct_site=ct_site,
+        overwrite=overwrite,
+        instance_segmentation=instance_segmentation,
+    )
+    # Every possible file is reserved, so a rerun cannot leave stale NIfTI outputs.
+    assets = () if weights_path is None else _assets(weights_path)
+    targets = output_targets(
+        output_dir, _OUTPUT_FILES, overwrite=overwrite, inputs=[case.source, *assets]
+    )
+    if weights_path is None:
+        from medmlx_core.runtime import import_mlx
+
+        from biomedparse_mlx.precision import request_precision
+
+        request_precision(parsed_precision)
+        import_mlx()
+    weights, tokenizer = assets or _assets(None)
+    return _segment(
+        case,
+        targets,
+        weights,
+        tokenizer,
+        slice_batch_size=slice_batch_size,
+        prompt_batch_size=prompt_batch_size,
+        existence_threshold=existence_threshold,
+        seed=seed,
+        instance_segmentation=instance_segmentation,
+        precision=parsed_precision,
+        revision=weights_revision(weights.parent),
+    )
+
+
+class BiomedParseModel:
+    """One loaded BiomedParse network reused for serial inputs until :meth:`close`.
+
+    The image encoder, text encoder and decoder load once, for one ``precision``;
+    the tokenizer file is read per call, as in :func:`run`. Each :meth:`run` call
+    then has the one-shot :func:`run` contract for one input. The model owns only the
+    network: images, features and masks belong to each call, and MLX's buffer cache
+    is cleared after each call. ``weights_revision`` is read at loading.
+    """
+
+    def __init__(
+        self, *, weights_path: PathLike | None = None, precision: Precision = "source-fp32"
+    ) -> None:
+        """Admit and load the model folder, raising like :func:`run`."""
+        from medmlx_core.runtime import import_mlx
+        from medmlx_core.weights import weights_revision
+
+        from biomedparse_mlx.model import load_network
+        from biomedparse_mlx.precision import check_matmul_precision, request_precision
+
+        parsed = parse_precision(precision)
+        request_precision(parsed)
+        mx = import_mlx()
+        check_matmul_precision(parsed)
+        weights, tokenizer = _assets(weights_path)
+        self._mx: MlxRuntime = mx
+        self._precision: Precision = precision
+        self._weights = weights
+        self._tokenizer = tokenizer
+        self._revision = weights_revision(weights.parent)
+        self._network: BioMedParse | None = load_network(
+            weights, model_config(), precision=parsed
+        )
+
+    def run(
+        self,
+        *,
+        image_path: PathLike,
+        prompt: str | list[str],
+        output_dir: PathLike,
+        labels: list[int] | None = None,
+        slice_batch_size: int = 2,
+        prompt_batch_size: int | None = None,
+        existence_threshold: float = 0.5,
+        seed: int = 0,
+        modality: ModalityName | None = None,
+        ct_site: CtSite | None = None,
+        overwrite: bool = False,
+        instance_segmentation: bool = False,
+    ) -> dict[str, object]:
+        """Segment one input with the loaded network; see :func:`run`.
+
+        Raises:
+            RuntimeError: The model is closed.
+        """
+        from medmlx_core.files import output_targets
+
+        network = self._network
+        if network is None:
+            raise RuntimeError("BiomedParse model is closed")
+        case = _check_case(
+            image_path=image_path,
+            prompt=prompt,
+            labels=labels,
+            slice_batch_size=slice_batch_size,
+            prompt_batch_size=prompt_batch_size,
+            existence_threshold=existence_threshold,
+            seed=seed,
+            modality=modality,
+            ct_site=ct_site,
+            overwrite=overwrite,
+            instance_segmentation=instance_segmentation,
+        )
+        targets = output_targets(
+            output_dir,
+            _OUTPUT_FILES,
+            overwrite=overwrite,
+            inputs=[case.source, self._weights, self._tokenizer],
+        )
+        try:
+            return _segment(
+                case,
+                targets,
+                self._weights,
+                self._tokenizer,
+                slice_batch_size=slice_batch_size,
+                prompt_batch_size=prompt_batch_size,
+                existence_threshold=existence_threshold,
+                seed=seed,
+                instance_segmentation=instance_segmentation,
+                precision=self._precision,
+                revision=self._revision,
+                network=network,
+            )
+        finally:
+            # Return this case's freed buffers so the next case starts from the
+            # resident weights alone, as a one-shot run in a new process would.
+            self._mx.clear_cache()
+
+    def close(self) -> None:
+        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
+        self._network = None
+        self._mx.clear_cache()
+
+    def __enter__(self) -> BiomedParseModel:
+        """Return this model for a ``with`` block that closes it on exit."""
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the model."""
+        self.close()
+
+
+def load_model(
+    *, weights_path: PathLike | None = None, precision: Precision = "source-fp32"
+) -> BiomedParseModel:
+    """Load BiomedParse once to segment several inputs, or for a MedMLX cohort.
+
+    ``weights_path`` and ``precision`` have their meaning in :func:`run`. Close the
+    returned model, or use it as a context manager, to release it.
+    """
+    return BiomedParseModel(weights_path=weights_path, precision=precision)
+
+
+_OUTPUT_FILES = {
+    "mask": "segmentation.npz",
+    "metadata": "run.json",
+    "mask_nifti": "segmentation.nii.gz",
+    "instances_nifti": "instances.nii.gz",
+}
+
+
+@dataclass(frozen=True)
+class _Case:
+    """One input after argument checks: its path, kind, prompts and windowing."""
+
+    source: Path
+    prompts: tuple[Prompt, ...]
+    is_nifti: bool
+    is_2d: bool
+    windowing: tuple[Modality, str | None] | None
+
+
+def _check_case(
+    *,
+    image_path: PathLike,
+    prompt: str | list[str],
+    labels: list[int] | None,
+    slice_batch_size: int,
+    prompt_batch_size: int | None,
+    existence_threshold: float,
+    seed: int,
+    modality: ModalityName | None,
+    ct_site: CtSite | None,
+    overwrite: bool,
+    instance_segmentation: bool,
+) -> _Case:
+    """Validate the per-input arguments and classify the input file."""
+    from medmlx_core.errors import InvalidInputError
+    from medmlx_core.files import input_file
+
     for name, flag in (("overwrite", overwrite), ("instance_segmentation", instance_segmentation)):
         if not isinstance(cast(object, flag), bool):  # JSON callers can send "false"
             raise InvalidInputError(f"{name} must be true or false")
@@ -416,7 +625,6 @@ def run(
     suffix = source.suffix.lower()
     is_dicom = suffix in DICOM_SUFFIXES
     is_2d = suffix in IMAGE_SUFFIXES or is_dicom
-    write_instances = is_nifti and instance_segmentation
     if (modality is not None or ct_site is not None) and not (is_nifti or is_dicom):
         raise InvalidInputError("modality/ct_site only apply to raw NIfTI or DICOM input")
     if not (is_nifti or is_2d) and suffix not in (".npy", ".npz"):
@@ -424,45 +632,48 @@ def run(
     if instance_segmentation and is_2d:
         raise InvalidInputError("instance_segmentation only applies to volume (non-2D) input")
     windowing = _parse_modality(modality, ct_site) if is_nifti or is_dicom else None
-    files = {
-        "mask": "segmentation.npz",
-        "metadata": "run.json",
-        "mask_nifti": "segmentation.nii.gz",
-        "instances_nifti": "instances.nii.gz",
-    }
-    # Every possible file is reserved, so a rerun cannot leave stale NIfTI outputs.
-    assets = () if weights_path is None else _assets(weights_path)
-    targets = output_targets(output_dir, files, overwrite=overwrite, inputs=[source, *assets])
-    if weights_path is None:
-        from medmlx_core.runtime import import_mlx
+    return _Case(source, prompts, is_nifti, is_2d, windowing)
 
-        from biomedparse_mlx.precision import request_precision
 
-        request_precision(parsed_precision)
-        import_mlx()
-    weights, tokenizer = assets or _assets(None)
-
+def _segment(
+    case: _Case,
+    targets: dict[str, Path],
+    weights: Path,
+    tokenizer: Path,
+    *,
+    slice_batch_size: int,
+    prompt_batch_size: int | None,
+    existence_threshold: float,
+    seed: int,
+    instance_segmentation: bool,
+    precision: Precision,
+    revision: str | None,
+    network: BioMedParse | None = None,
+) -> dict[str, object]:
+    """Infer one checked input, publish its outputs and describe them."""
     import numpy as np
+    from medmlx_core.files import publish
 
     started = perf_counter()
-    if is_2d:
+    if case.is_2d:
         arrays, receipt, nifti = _run_2d(
-            source,
-            prompts,
+            case.source,
+            case.prompts,
             weights,
             tokenizer,
             existence_threshold=existence_threshold,
             slice_batch_size=slice_batch_size,
             seed=seed,
             prompt_batch_size=prompt_batch_size,
-            precision=parsed_precision,
-            windowing=windowing,
+            precision=precision,
+            windowing=case.windowing,
             started=started,
+            network=network,
         )
     else:
         arrays, receipt, nifti = _run_3d(
-            source,
-            prompts,
+            case.source,
+            case.prompts,
             weights,
             tokenizer,
             slice_batch_size=slice_batch_size,
@@ -470,13 +681,14 @@ def run(
             existence_threshold=existence_threshold,
             seed=seed,
             instance_segmentation=instance_segmentation,
-            write_instances=write_instances,
-            precision=parsed_precision,
-            windowing=windowing,
+            write_instances=case.is_nifti and instance_segmentation,
+            precision=precision,
+            windowing=case.windowing,
             started=started,
+            network=network,
         )
     details = asdict(receipt)
-    details["weights_revision"] = weights_revision(weights.parent)
+    details["weights_revision"] = revision
     writes: dict[Path, Callable[[Path], object]] = {
         targets["mask"]: lambda path: np.savez_compressed(path, allow_pickle=False, **arrays),
         targets["metadata"]: lambda path: path.write_text(
@@ -488,5 +700,7 @@ def run(
     publish(writes, remove=[path for role, path in targets.items() if role not in written])
     outputs = {"mask": str(targets["mask"]), "metadata": str(targets["metadata"])}
     outputs.update({role: str(targets[role]) for role in nifti})
-    artifacts = output_artifacts(outputs, prompts, is_nifti=is_nifti, is_2d=is_2d)
+    artifacts = output_artifacts(
+        outputs, case.prompts, is_nifti=case.is_nifti, is_2d=case.is_2d
+    )
     return {"outputs": outputs, "artifacts": artifacts, "details": details}

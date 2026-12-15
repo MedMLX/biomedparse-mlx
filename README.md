@@ -58,6 +58,23 @@ Weights download from `MedMLX/biomedparse-v2-mlx` on first use; `medmlx setup bi
 downloads them ahead of time. To use your own copy, pass a folder containing
 `biomedparse-v2.safetensors` and `tokenizer.json` as `weights_path`.
 
+To segment several images with one loaded model, use `load_model`. It takes
+`weights_path` and `precision`; each `model.run` call takes the other arguments of `run`:
+
+```python
+from biomedparse_mlx import load_model
+
+with load_model() as model:
+    for case in ["case1", "case2"]:
+        model.run(
+            image_path=f"{case}.nii.gz",
+            modality="ct",
+            ct_site="abdomen",
+            prompt="Visualization of the liver in abdominal CT imaging",
+            output_dir=f"outputs/{case}",
+        )
+```
+
 ### Inputs and outputs
 
 | Argument | Meaning |
