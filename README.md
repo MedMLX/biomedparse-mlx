@@ -24,7 +24,7 @@ Segment 3D medical images from text prompts with Microsoft BiomedParse v2 and na
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `biomedparse-v2` | 1.5 GB | 3.8 GB | Four organ prompts on a 768×768×101 abdominal CT |
+| `biomedparse-v2` | 1.5 GB | 3.8 GB measured, 3.9 GB declared to MedMLX | Four organ prompts on a 768×768×101 abdominal CT |
 
 ## Install
 
@@ -119,7 +119,7 @@ take `--overwrite` or `--no-overwrite`.
 Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `biomedparse-v2` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
+uv tool install --python 3.13 --with "medmlx-core>=0.3.6,<0.3.7" "medmlx[segment,mcp]"
 MEDMLX="$(uv tool dir --bin --color never)/medmlx"
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"

@@ -9,6 +9,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Literal, cast
 
 # MedMLX resolves path annotations at runtime when parsing CLI arguments.
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.files import PathLike
 
 from biomedparse_mlx.ontology import (
@@ -33,12 +34,12 @@ type ModalityName = Literal["ct", "other"]
 type CtSite = Literal["abdomen", "lung", "pelvis", "liver", "colon", "pancreas"]
 
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": model_config().id,
     "label": "BioMedParse v2",
     "task": "segmentation",
     "run": "biomedparse_mlx.medmlx:run",
-    # Measured MLX peak for four prompts on a 768x768x101 abdominal CT; larger inputs need more.
+    # Memory declared for four prompts on a 768x768x101 abdominal CT.
     "peak_memory_gb": 3.9,
     "summary": "Text-guided 3D segmentation with native MLX and slice existence classification.",
 }
