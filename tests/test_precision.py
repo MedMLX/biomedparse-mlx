@@ -257,4 +257,5 @@ def test_run_records_precision_in_details_and_receipt(
     assert details["precision"] == "fast-bf16"
     receipt = json.loads((output_dir / "run.json").read_text())
     assert receipt["precision"] == "fast-bf16"
+    assert receipt["weights_revision"] == details["weights_revision"]
 
