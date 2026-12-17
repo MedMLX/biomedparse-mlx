@@ -33,6 +33,27 @@ def test_describe_example_accepts_raw_ct(tmp_path: Path, monkeypatch: pytest.Mon
         cast(Callable[..., object], run)(**example)
 
 
+def test_uppercase_nifti_suffix_routes_as_nifti_before_weights_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uppercase .NII.GZ passes modality=ct admission and avoids the 2D Pillow branch."""
+    image = tmp_path / "SCAN.NII.GZ"
+    image.write_bytes(b"not-a-png")
+
+    def download(model_id: str) -> Path:
+        raise FileNotFoundError(model_id)
+
+    monkeypatch.setattr(import_module("medmlx_core.weights"), "weights_dir", download)
+    with pytest.raises(FileNotFoundError, match="biomedparse-v2"):
+        run(
+            image_path=str(image),
+            prompt="liver",
+            modality="ct",
+            ct_site="abdomen",
+            output_dir=str(tmp_path / "out"),
+        )
+
+
 @pytest.mark.parametrize(
     ("image", "threshold", "overwrite", "existing", "error"),
     [
