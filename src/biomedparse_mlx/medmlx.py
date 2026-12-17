@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal, cast
 
 # MedMLX resolves path annotations at runtime when parsing CLI arguments.
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.files import PathLike
 
 from biomedparse_mlx.ontology import (
@@ -37,12 +39,19 @@ if TYPE_CHECKING:
 type ModalityName = Literal["ct", "other"]
 type CtSite = Literal["abdomen", "lung", "pelvis", "liver", "colon", "pancreas"]
 
+_MODALITIES: tuple[ModalityName, ...] = ("ct", "other")
+_CT_SITES: tuple[CtSite, ...] = ("abdomen", "colon", "liver", "lung", "pancreas", "pelvis")
+_REF_VOXELS = 768 * 768 * 101
+_REF_PROMPTS = 4
+
 
 MODEL: ModelDeclaration = {
     "id": model_config().id,
     "label": "BioMedParse v2",
     "task": "segmentation",
     "run": "biomedparse_mlx.medmlx:run",
+    "validate_arguments": "biomedparse_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "biomedparse_mlx.medmlx:estimate_peak_bytes",
     "cohort": "biomedparse_mlx.medmlx:load_model",
     # Measured MLX peak for four prompts on a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 3.9,
@@ -55,6 +64,114 @@ MODEL: ModelDeclaration = {
         "output_dir": "biomedparse_out",
     },
 }
+
+
+def estimate_peak_bytes(
+    *,
+    arguments: Mapping[str, object],
+    images: Sequence[EstimateImage],
+    device: Mapping[str, object] | None = None,
+    reference_peak_bytes: int | None = None,
+) -> int | None:
+    """Estimate 3D volume MLX peak bytes from the measured reference working set."""
+    if (
+        type(reference_peak_bytes) is not int
+        or reference_peak_bytes <= 0
+        or len(images) != 1
+        or arguments.get("weights_path") is not None
+    ):
+        return None
+    image_path = arguments.get("image_path")
+    if image_path is not None:
+        if not isinstance(image_path, str | Path):
+            return None
+        source = Path(image_path)
+        name = source.name.lower()
+        suffix = source.suffix.lower()
+        if not name.endswith(NIFTI_SUFFIXES) and suffix not in (".npy", ".npz"):
+            return None
+    shape = images[0]["shape"]
+    if len(shape) != 3 or not all(type(n) is int and 0 < n < 2**31 for n in shape):
+        return None
+    slice_batch = arguments.get("slice_batch_size", 2)
+    if type(slice_batch) is not int or slice_batch < 1:
+        return None
+    prompt_count = 1
+    if "prompt" in arguments:
+        raw_prompt = arguments["prompt"]
+        if isinstance(raw_prompt, str):
+            prompt_count = 1
+        elif isinstance(raw_prompt, list):
+            items = cast(list[object], raw_prompt)
+            if not items or not all(isinstance(item, str) for item in items):
+                return None
+            prompt_count = len(items)
+        else:
+            return None
+    prompt_batch = arguments.get("prompt_batch_size")
+    if prompt_batch is None:
+        active_prompts = prompt_count
+    elif type(prompt_batch) is int and prompt_batch >= 1:
+        active_prompts = min(prompt_count, prompt_batch)
+    else:
+        return None
+    voxels = math.prod(shape)
+    # Keep the measured 4-prompt 768x768x101 peak as a floor; add float32 volume and
+    # active-prompt probability buffers above that reference working set.
+    extra_volume = 2 * max(0, voxels - _REF_VOXELS)
+    extra_prompts = max(0, active_prompts * voxels - _REF_PROMPTS * _REF_VOXELS)
+    return reference_peak_bytes + 4 * (extra_volume + extra_prompts)
+
+
+def validate_arguments(
+    *,
+    image_path: PathLike,
+    prompt: str | list[str],
+    labels: list[int] | None = None,
+    slice_batch_size: int = 2,
+    prompt_batch_size: int | None = None,
+    existence_threshold: float = 0.5,
+    seed: int = 0,
+    modality: ModalityName | None = None,
+    ct_site: CtSite | None = None,
+    overwrite: bool = False,
+    instance_segmentation: bool = False,
+    precision: Precision = "source-fp32",
+    **_: object,
+) -> None:
+    """Validate BioMedParse options without reading files or loading MLX."""
+    from medmlx_core.errors import InvalidInputError
+
+    parse_precision(precision)
+    _check_options(
+        prompt=prompt,
+        labels=labels,
+        slice_batch_size=slice_batch_size,
+        prompt_batch_size=prompt_batch_size,
+        existence_threshold=existence_threshold,
+        seed=seed,
+        overwrite=overwrite,
+        instance_segmentation=instance_segmentation,
+    )
+    try:
+        source = Path(image_path)
+    except TypeError as error:
+        raise InvalidInputError("image_path must be a file path") from error
+    # A DICOM series directory is converted to NIfTI by the hub after preflight.
+    # Leave unknown suffixes to the worker, which can inspect the actual file.
+    if not source.name.lower().endswith(NIFTI_SUFFIXES) and source.suffix.lower() not in (
+        *IMAGE_SUFFIXES, *DICOM_SUFFIXES, ".npy", ".npz",
+    ):
+        _check_modality(modality, ct_site)
+        return
+    is_nifti, is_dicom, _is_raster = _classify_input(
+        source,
+        modality=modality,
+        ct_site=ct_site,
+        instance_segmentation=instance_segmentation,
+    )
+    if is_nifti or is_dicom:
+        _check_modality(modality, ct_site)
 
 
 def _prompt_texts(value: object) -> list[str]:
@@ -71,6 +188,23 @@ def _prompt_texts(value: object) -> list[str]:
     return cast(list[str], value)
 
 
+def _check_modality(modality: ModalityName | None, ct_site: CtSite | None) -> ModalityName:
+    """Validate raw-input windowing options without importing preprocessing."""
+    from medmlx_core.errors import InvalidInputError
+
+    if modality is None:
+        raise InvalidInputError(
+            'modality is required for raw NIfTI or DICOM input; pass modality="ct" or "other"'
+        )
+    if modality not in _MODALITIES:
+        raise InvalidInputError('modality must be "ct" or "other"')
+    if modality != "ct" and ct_site is not None:
+        raise InvalidInputError('ct_site only applies when modality is "ct"')
+    if modality == "ct" and ct_site not in _CT_SITES:
+        raise InvalidInputError(f'ct_site must be one of {list(_CT_SITES)} for modality="ct"')
+    return modality
+
+
 def _parse_modality(
     modality: ModalityName | None, ct_site: CtSite | None
 ) -> tuple[Modality, str | None]:
@@ -79,16 +213,11 @@ def _parse_modality(
 
     from biomedparse_mlx.preprocessing import CT_WINDOWS, Modality
 
-    if modality is None:
-        raise InvalidInputError(
-            'modality is required for raw NIfTI or DICOM input; pass modality="ct" or "other"'
-        )
+    checked = _check_modality(modality, ct_site)
     try:
-        parsed = Modality(modality)
+        parsed = Modality(checked)
     except ValueError as error:
         raise InvalidInputError('modality must be "ct" or "other"') from error
-    if parsed is not Modality.CT and ct_site is not None:
-        raise InvalidInputError('ct_site only applies when modality is "ct"')
     if parsed is Modality.CT and ct_site not in CT_WINDOWS:
         raise InvalidInputError(f'ct_site must be one of {sorted(CT_WINDOWS)} for modality="ct"')
     return parsed, ct_site
@@ -589,6 +718,60 @@ class _Case:
     windowing: tuple[Modality, str | None] | None
 
 
+def _check_options(
+    *,
+    prompt: str | list[str],
+    labels: list[int] | None,
+    slice_batch_size: int,
+    prompt_batch_size: int | None,
+    existence_threshold: float,
+    seed: int,
+    overwrite: bool,
+    instance_segmentation: bool,
+) -> tuple[Prompt, ...]:
+    """Validate path-independent run arguments and return normalized prompts."""
+    from medmlx_core.errors import InvalidInputError
+
+    for name, flag in (("overwrite", overwrite), ("instance_segmentation", instance_segmentation)):
+        if not isinstance(cast(object, flag), bool):  # JSON callers can send "false"
+            raise InvalidInputError(f"{name} must be true or false")
+    if prompt_batch_size is not None and (
+        type(prompt_batch_size) is not int or prompt_batch_size < 1
+    ):
+        raise InvalidInputError("prompt_batch_size must be a positive integer or null")
+    if type(slice_batch_size) is not int or slice_batch_size < 1:
+        raise InvalidInputError("slice_batch_size must be a positive integer")
+    if type(seed) is not int or seed < 0:
+        raise InvalidInputError("seed must be a non-negative integer")
+    if type(existence_threshold) not in (int, float) or not 0 <= existence_threshold <= 1:
+        raise InvalidInputError("existence_threshold must be a number in [0, 1]")
+    return _build_prompts(prompt, labels)
+
+
+def _classify_input(
+    source: Path,
+    *,
+    modality: ModalityName | None,
+    ct_site: CtSite | None,
+    instance_segmentation: bool,
+) -> tuple[bool, bool, bool]:
+    """Check suffix-dependent options and return ``(is_nifti, is_dicom, is_2d)``."""
+    from medmlx_core.errors import InvalidInputError
+
+    name = source.name.lower()
+    is_nifti = name.endswith(NIFTI_SUFFIXES)
+    suffix = source.suffix.lower()
+    is_dicom = suffix in DICOM_SUFFIXES
+    is_2d = suffix in IMAGE_SUFFIXES or is_dicom
+    if (modality is not None or ct_site is not None) and not (is_nifti or is_dicom):
+        raise InvalidInputError("modality/ct_site only apply to raw NIfTI or DICOM input")
+    if not (is_nifti or is_2d) and suffix not in (".npy", ".npz"):
+        raise InvalidInputError("Input must be .npy, .npz, .nii[.gz], or a 2D image/DICOM file")
+    if instance_segmentation and is_2d:
+        raise InvalidInputError("instance_segmentation only applies to volume (non-2D) input")
+    return is_nifti, is_dicom, is_2d
+
+
 def _check_case(
     *,
     image_path: PathLike,
@@ -604,36 +787,25 @@ def _check_case(
     instance_segmentation: bool,
 ) -> _Case:
     """Validate the per-input arguments and classify the input file."""
-    from medmlx_core.errors import InvalidInputError
     from medmlx_core.files import input_file
 
-    for name, flag in (("overwrite", overwrite), ("instance_segmentation", instance_segmentation)):
-        if not isinstance(cast(object, flag), bool):  # JSON callers can send "false"
-            raise InvalidInputError(f"{name} must be true or false")
-    if prompt_batch_size is not None and (
-        type(prompt_batch_size) is not int or prompt_batch_size < 1
-    ):
-        raise InvalidInputError("prompt_batch_size must be a positive integer or null")
-    if type(slice_batch_size) is not int or slice_batch_size < 1:
-        raise InvalidInputError("slice_batch_size must be a positive integer")
-    if type(seed) is not int or seed < 0:
-        raise InvalidInputError("seed must be a non-negative integer")
-    if type(existence_threshold) not in (int, float) or not 0 <= existence_threshold <= 1:
-        raise InvalidInputError("existence_threshold must be a number in [0, 1]")
-    prompts = _build_prompts(prompt, labels)
-
+    prompts = _check_options(
+        prompt=prompt,
+        labels=labels,
+        slice_batch_size=slice_batch_size,
+        prompt_batch_size=prompt_batch_size,
+        existence_threshold=existence_threshold,
+        seed=seed,
+        overwrite=overwrite,
+        instance_segmentation=instance_segmentation,
+    )
     source = input_file("image_path", image_path).resolve()
-    name = source.name.lower()
-    is_nifti = name.endswith(NIFTI_SUFFIXES)
-    suffix = source.suffix.lower()
-    is_dicom = suffix in DICOM_SUFFIXES
-    is_2d = suffix in IMAGE_SUFFIXES or is_dicom
-    if (modality is not None or ct_site is not None) and not (is_nifti or is_dicom):
-        raise InvalidInputError("modality/ct_site only apply to raw NIfTI or DICOM input")
-    if not (is_nifti or is_2d) and suffix not in (".npy", ".npz"):
-        raise InvalidInputError("Input must be .npy, .npz, .nii[.gz], or a 2D image/DICOM file")
-    if instance_segmentation and is_2d:
-        raise InvalidInputError("instance_segmentation only applies to volume (non-2D) input")
+    is_nifti, is_dicom, is_2d = _classify_input(
+        source,
+        modality=modality,
+        ct_site=ct_site,
+        instance_segmentation=instance_segmentation,
+    )
     windowing = _parse_modality(modality, ct_site) if is_nifti or is_dicom else None
     return _Case(source, prompts, is_nifti, is_2d, windowing)
 
