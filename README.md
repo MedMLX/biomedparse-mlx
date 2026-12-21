@@ -16,7 +16,7 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 
 <sub>Four text prompts label the liver, spleen and both kidneys on [AMOS22](https://doi.org/10.5281/zenodo.7262581) CT (Ji et al., 2022). Image shared under CC BY-SA 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/biomedparse-mlx/) · [Weights](https://huggingface.co/MedMLX/biomedparse-v2-mlx) · [Original model](https://github.com/microsoft/BiomedParse)
+[Model guide](https://medmlx.org/models/biomedparse-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/biomedparse-v2-mlx) · [Original model](https://github.com/microsoft/BiomedParse)
 
 </div>
 
