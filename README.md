@@ -7,7 +7,7 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 [![PyPI](https://img.shields.io/pypi/v/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/biomedparse-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/biomedparse-v2-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -33,7 +33,7 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "biomedparse-mlx>=0.4.0"
+uv pip install "biomedparse-mlx>=0.4.1"
 ```
 
 `run` takes a `precision` argument, and `run.json` records the `slice_axis` of 3D inputs.
@@ -150,4 +150,4 @@ medmlx describe biomedparse-v2
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.0/LICENSE). See [third-party notices](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. BiomedParse weights are CC-BY-NC-SA-4.0.
+[Apache-2.0](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/LICENSE). See [third-party notices](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. BiomedParse weights are CC-BY-NC-SA-4.0.
