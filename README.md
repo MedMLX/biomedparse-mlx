@@ -98,7 +98,7 @@ with load_model() as model:
 
 | Input | Outputs |
 | :--- | :--- |
-| Volume | `segmentation.npz` (`segs`: uint16 labels on the input grid; `existence`: prompt-by-slice probabilities) and `run.json` (role `metadata`) with the source revision, prompts, settings and `slice_axis`. NIfTI input also gets `segmentation.nii.gz` on the source affine. `instance_segmentation=True` adds an `instances` array (and `instances.nii.gz`) |
+| Volume | `outputs["mask"]` points to `segmentation.npz` (`segs`: uint16 labels on the input grid; `existence`: prompt-by-slice probabilities) and `run.json` (role `metadata`) with the source revision, prompts, settings and `slice_axis`. For NIfTI input, `outputs["mask_nifti"]` points to `segmentation.nii.gz` on the source affine. `instance_segmentation=True` adds an `instances` array and, for NIfTI input, `outputs["instances_nifti"]` |
 | 2D image | `segmentation.npz` with per-prompt `masks`, `probabilities` and `existence`, following upstream's `inference_2d.py` |
 
 - **Several prompts** on a volume are merged with per-slice mask NMS and an argmax
