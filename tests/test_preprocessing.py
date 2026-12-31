@@ -193,3 +193,29 @@ def test_load_2d_image_refuses_16_bit_color(tmp_path: Path) -> None:
     ))
     with pytest.raises(ValueError, match="8-bit"):
         load_2d_image(path)
+
+
+@pytest.mark.parametrize(("photometric", "output"), [
+    ("MONOCHROME1", [[255, 170], [85, 0]]),
+    ("MONOCHROME2", [[0, 85], [170, 255]]),
+])
+def test_dicom_without_rescale_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, photometric: str, output: list[list[int]]
+) -> None:
+    from types import SimpleNamespace
+
+    from biomedparse_mlx.image2d import load_dicom_slice
+
+    path = tmp_path / "slice.dcm"
+    path.touch()
+    dataset = SimpleNamespace(
+        pixel_array=np.array([[0, 1], [2, 3]], dtype=np.uint16),
+        PhotometricInterpretation=photometric,
+    )
+
+    def read_dataset(path: str) -> SimpleNamespace:
+        return dataset
+
+    monkeypatch.setattr("pydicom.dcmread", read_dataset)
+    actual = load_dicom_slice(path, modality=Modality.CT, ct_site="abdomen")
+    np.testing.assert_array_equal(actual, output)

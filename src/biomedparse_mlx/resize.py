@@ -24,8 +24,9 @@ class ResizeMode(StrEnum):
     BICUBIC = "bicubic"
 
 
-def _cubic(distance: NDArray[np.float64 | np.float32], coefficient: float) -> NDArray[np.float32]:
-    """Keys cubic convolution kernel with parameter ``coefficient`` (the usual ``a``)."""
+def _cubic(distance: NDArray[np.float64 | np.float32]) -> NDArray[np.float32]:
+    """Keys cubic convolution for antialiased bicubic interpolation."""
+    coefficient = -0.5
     x = np.abs(distance)
     inner = ((coefficient + 2) * x - (coefficient + 3)) * x * x + 1
     outer = ((coefficient * x - 5 * coefficient) * x + 8 * coefficient) * x - 4 * coefficient
@@ -54,7 +55,6 @@ def _weights_np(
     source: int,
     target: int,
     mode: ResizeMode,
-    antialias: bool,
 ) -> tuple[NDArray[np.int32], NDArray[np.float32]]:
     """Compute cached source indices and interpolation weights for one resize axis."""
     scale = np.float32(source / target)
@@ -68,7 +68,7 @@ def _weights_np(
     left = np.maximum((center - support + 0.5).astype(np.int32), 0)
     right = np.minimum((center + support + 0.5).astype(np.int32), source)
     index = left[:, None] + np.arange(2 * math.ceil(support) + 1, dtype=np.int32)
-    weight = _cubic((index - center[:, None] + 0.5) / max(float(scale), 1), -0.5)
+    weight = _cubic((index - center[:, None] + 0.5) / max(float(scale), 1))
     weight = np.where(index < right[:, None], weight, 0)
     weight = weight / weight.sum(axis=-1, keepdims=True)
     return np.clip(index, 0, source - 1), weight.astype(np.float32)
@@ -78,10 +78,9 @@ def _weights(
     source: int,
     target: int,
     mode: ResizeMode,
-    antialias: bool,
 ) -> tuple[mx.array, mx.array]:
     """Compute source indices and interpolation weights for one resize axis as MLX arrays."""
-    index, weight = _weights_np(source, target, mode, antialias)
+    index, weight = _weights_np(source, target, mode)
     return from_numpy(index), from_numpy(weight)
 
 
@@ -134,16 +133,31 @@ def _separable_axis_contract(
     values: mx.array, axis: int, index: mx.array, weights: mx.array
 ) -> mx.array:
     """Gather ``index`` along ``axis`` and contract with ``weights``."""
-    samples = mx.take(values, index, axis=axis)
-    shape = [1] * samples.ndim
-    shape[axis : axis + 2] = list(weights.shape)
-    return (samples * mx.reshape(weights, shape)).sum(axis=axis + 1)
+    # Bound the temporary gather and product for large mask upsampling. Each
+    # output still sums the same taps in the same order as an unchunked call.
+    target, taps = weights.shape
+    elements_per_row = values.size // values.shape[axis] * taps
+    # Leave ordinary model batches intact. Above 64 MiB per FP32 temporary,
+    # evaluate up to 8 MiB of samples at a time.
+    rows = target if target * elements_per_row <= 1 << 24 else max(1, (1 << 21) // elements_per_row)
+    shape = [1] * (values.ndim + 1)
+    shape[axis : axis + 2] = [-1, taps]
+    chunks: list[mx.array] = []
+    for start in range(0, target, rows):
+        end = start + rows
+        samples = mx.take(values, index[start:end], axis=axis)
+        part = (samples * mx.reshape(weights[start:end], shape)).sum(axis=axis + 1)
+        if rows >= target:
+            return part
+        evaluate(part)
+        chunks.append(part)
+    return mx.concatenate(chunks, axis=axis)
 
 
 def resize_uint8_bicubic_array(values: mx.array, size: tuple[int, int]) -> mx.array:
     """Resize a uint8 MLX NHWC batch with Torch's separable fixed-point bicubic kernel.
 
-    Matches :func:`resize_uint8_bicubic` bit-for-bit without copying back to NumPy.
+    Round and clamp each axis separately, width first, as in ATen on CPU.
     """
     if values.ndim != 4 or values.dtype != mx.uint8 or min(values.shape) < 1 or min(size) < 1:
         raise ValueError("resize_uint8_bicubic requires uint8 NHWC input and a positive size")
@@ -158,24 +172,6 @@ def resize_uint8_bicubic_array(values: mx.array, size: tuple[int, int]) -> mx.ar
         rounded = (total + (1 << (precision - 1))) >> precision
         result = mx.clip(rounded, 0, 255).astype(mx.uint8)
     return result
-
-
-def resize_uint8_bicubic(values: NDArray[np.uint8], size: tuple[int, int]) -> NDArray[np.uint8]:
-    """Resize a uint8 NHWC batch as ``F.interpolate(..., mode="bicubic")`` does on CPU uint8.
-
-    Upstream BiomedParse resizes its uint8 volumes this way before casting to
-    int. Unlike the float kernel, ATen resizes width then height in separate
-    fixed-point passes, rounding and clamping to 0..255 after each one, so
-    results differ from a rounded float bicubic resize near strong edges.
-
-    Raises:
-        ValueError: ``values`` is not a 4D uint8 array or ``size`` is not positive.
-    """
-    if values.ndim != 4 or values.dtype != np.uint8 or min(values.shape) < 1 or min(size) < 1:
-        raise ValueError("resize_uint8_bicubic requires uint8 NHWC input and a positive size")
-    resized = resize_uint8_bicubic_array(from_numpy(values), size)
-    evaluate(resized)
-    return np.array(resized, dtype=np.uint8)
 
 
 def resize(
@@ -210,6 +206,6 @@ def resize(
     for axis, target in ((2, size[1]), (1, size[0])):
         if values.shape[axis] == target:
             continue
-        index, weights = _weights(values.shape[axis], target, mode, antialias)
+        index, weights = _weights(values.shape[axis], target, mode)
         values = _separable_axis_contract(values, axis, index, weights)
     return values

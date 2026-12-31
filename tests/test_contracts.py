@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
+from medmlx_core.volumes import read_volume, write_volume
 from numpy.typing import NDArray
 
 from biomedparse_mlx.medmlx import MODEL, load_model, output_artifacts, run
@@ -23,7 +24,9 @@ def test_describe_example_accepts_raw_ct(tmp_path: Path, monkeypatch: pytest.Mon
     example = MODEL.get("example_arguments")
     assert example is not None
     monkeypatch.chdir(tmp_path)
-    Path(str(example["image_path"])).touch()
+    write_volume(
+        Path(str(example["image_path"])), np.ones((2, 3, 4)), np.eye(4), dtype=np.float32
+    )
 
     def download(model_id: str) -> Path:
         raise FileNotFoundError(model_id)
@@ -33,18 +36,25 @@ def test_describe_example_accepts_raw_ct(tmp_path: Path, monkeypatch: pytest.Mon
         cast(Callable[..., object], run)(**example)
 
 
-def test_uppercase_nifti_suffix_routes_as_nifti_before_weights_download(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("corrupt", [True, False], ids=["header", "nonfinite"])
+def test_bad_nifti_fails_before_weights_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: bool,
 ) -> None:
-    """Uppercase .NII.GZ passes modality=ct admission and avoids the 2D Pillow branch."""
-    image = tmp_path / "SCAN.NII.GZ"
-    image.write_bytes(b"not-a-png")
+    """Reject invalid NIfTI headers and voxels before resolving weights."""
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "empty"))
+    if corrupt:
+        image = tmp_path / "SCAN.NII.GZ"
+        image.write_bytes(b"not-a-png")
+    else:
+        nib = import_module("nibabel")
+        image = tmp_path / "scan.nii.gz"
+        nib.save(nib.Nifti1Image(np.full((2, 3, 4), np.nan), np.eye(4)), image)
 
     def download(model_id: str) -> Path:
-        raise FileNotFoundError(model_id)
+        raise AssertionError(f"downloaded {model_id} for a corrupt file")
 
     monkeypatch.setattr(import_module("medmlx_core.weights"), "weights_dir", download)
-    with pytest.raises(FileNotFoundError, match="biomedparse-v2"):
+    with pytest.raises(InvalidInputError):
         run(
             image_path=str(image),
             prompt="liver",
@@ -301,3 +311,66 @@ def test_loaded_model_matches_one_shot_runs(
             assert got.files == want.files
             for name in want.files:
                 np.testing.assert_array_equal(got[name], want[name])
+
+
+def test_nifti_axis_and_outputs_follow_the_source_grid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A permuted, reversed stack must reach the model in superior, anterior, right order."""
+    import json
+
+    from biomedparse_mlx.ontology import Segmentation, Volume
+
+    image = tmp_path / "scan.nii.gz"
+    affine = np.array([[0, 0, 1, 0], [1, 0, 0, 0], [0, -2, 0, 6], [0, 0, 0, 1]], float)
+    raw = np.arange(5 * 4 * 6, dtype=np.int16).reshape(5, 4, 6)
+    write_volume(image, raw, affine, dtype=np.int16)
+    labels = np.zeros((4, 5, 6), dtype=np.uint16)
+    labels[0, 1, 2] = 1
+    scores = np.array([[0.25, 0.5, 0.75, 1]], dtype=np.float32)
+
+    def segment(
+        volume: Volume, prompts: tuple[Prompt, ...], *args: object, **kwargs: object
+    ) -> Segmentation:
+        expected = raw[:, ::-1, :].swapaxes(0, 1).astype(float)
+        expected -= expected[:, :1, :1].copy()
+        np.testing.assert_allclose(volume.data, expected / 101 * 255, rtol=1e-7)
+        return Segmentation(labels, scores, prompts, "mlx", labels * 2)
+
+    monkeypatch.setattr("biomedparse_mlx.pipeline.segment_volume", segment)
+    for name in ("biomedparse-v2.safetensors", "tokenizer.json"):
+        (tmp_path / name).write_bytes(b"unused")
+    out = tmp_path / "out"
+    run(
+        image_path=image, prompt="liver", modality="ct", ct_site="abdomen",
+        instance_segmentation=True, weights_path=tmp_path, output_dir=out,
+    )
+    receipt = json.loads((out / "run.json").read_text())
+    assert receipt["slice_axis"] == 1
+    source = np.zeros_like(raw, dtype=np.uint16)
+    source[1, 3, 2] = 1
+    with np.load(out / "segmentation.npz") as arrays:
+        np.testing.assert_array_equal(arrays["existence"], scores[:, ::-1])
+        np.testing.assert_array_equal(arrays["segs"], source)
+        np.testing.assert_array_equal(arrays["instances"], source * 2)
+    for stem, factor in (("segmentation", 1), ("instances", 2)):
+        result = read_volume(out / f"{stem}.nii.gz")
+        np.testing.assert_array_equal(result.affine, affine)
+        np.testing.assert_array_equal(result.data, source * factor)
+
+
+def test_single_image_rejects_stacks_and_uses_display_orientation(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from biomedparse_mlx.image2d import load_2d_image
+
+    image = Image.fromarray(np.arange(12, dtype=np.uint8).reshape(3, 4))
+    stack = tmp_path / "stack.tif"
+    image.save(stack, save_all=True, append_images=[image])
+    with pytest.raises(ValueError, match="single"):
+        load_2d_image(stack)
+    path = tmp_path / "rotated.png"
+    exif = Image.Exif()
+    exif[274] = 6
+    image.save(path, exif=exif)
+    np.testing.assert_array_equal(load_2d_image(path), np.rot90(np.asarray(image), -1))

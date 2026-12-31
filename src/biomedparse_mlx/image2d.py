@@ -46,14 +46,18 @@ def load_2d_image(path: Path) -> NDArray[np.uint8]:
             than 8 bits per channel.
     """
     from medmlx_core.images import exceeds_8_bits
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     if not path.is_file():
         raise FileNotFoundError(f"Input image not found: {path}")
     with Image.open(path) as handle:
+        if getattr(handle, "n_frames", 1) > 1:
+            raise ValueError("Expected a single 2D image. Split multi-frame images first.")
         if exceeds_8_bits(handle) or handle.mode not in ("L", "RGB", "RGBA", "P"):
             raise ValueError("Preprocess medical intensities into an 8-bit L or RGB image first.")
-        converted = handle.convert("L" if handle.mode == "L" else "RGB")
+        converted = ImageOps.exif_transpose(handle)
+        if converted.mode not in ("L", "RGB"):
+            converted = converted.convert("RGB")
         return np.asarray(converted, dtype=np.uint8)
 
 
@@ -61,14 +65,14 @@ def load_dicom_slice(path: Path, *, modality: Modality, ct_site: str | None) -> 
     """Upstream's ``inference_utils/processing_utils.py`` ``read_dicom``, stopped at
     0..255 (no resize/channel-stack; this package's own 2D resize follows instead).
 
-    Pixels are converted with ``RescaleSlope``/``RescaleIntercept``, windowed with
+    Pixels are rescaled when both rescale tags are present, windowed with
     :func:`normalize_intensity_slice` and returned as a uint8 ``(H, W)`` array
     (fractions truncated).
 
     Raises:
         FileNotFoundError: ``path`` is not a file.
         ValueError: The file is not DICOM (no File Meta header or ``DICM``
-            prefix), the dataset has no rescale slope or intercept, or the pixel
+            prefix), rescale tags are incomplete, or the pixel
             data is not a single 2D slice that windowing accepts.
     """
     import pydicom
@@ -81,12 +85,19 @@ def load_dicom_slice(path: Path, *, modality: Modality, ct_site: str | None) -> 
     except InvalidDicomError as error:
         raise ValueError(f"{path} is not a DICOM file: {error}") from error
     try:
-        intensities = dataset.pixel_array * dataset.RescaleSlope + dataset.RescaleIntercept
+        pixels = dataset.pixel_array
     except AttributeError as error:
-        raise ValueError(f"DICOM {path} has no rescale slope/intercept") from error
+        raise ValueError(f"Cannot decode DICOM pixels in {path}: {error}") from error
+    if hasattr(dataset, "RescaleSlope") != hasattr(dataset, "RescaleIntercept"):
+        raise ValueError("DICOM rescale requires both slope and intercept")
+    intensities = pixels * getattr(dataset, "RescaleSlope", 1.0) + getattr(
+        dataset, "RescaleIntercept", 0.0
+    )
     normalized = normalize_intensity_slice(
         np.asarray(intensities), modality=modality, ct_site=ct_site
     )
+    if dataset.PhotometricInterpretation == "MONOCHROME1":
+        normalized = 255 - normalized
     return np.clip(normalized, 0, 255).astype(np.uint8)
 
 
@@ -107,7 +118,7 @@ def existence_gated_probabilities(
     mask_logits: mx.array, existence_logits: mx.array, threshold: float
 ) -> tuple[mx.array, mx.array]:
     """Upstream's ``predict_image``: ``logits.sigmoid() * (existence > threshold)``,
-    with no cross-prompt NMS or merge (unlike the multi-slice 3D ``postprocess``).
+    with no cross-prompt NMS or merge (unlike the multi-slice 3D merge).
 
     ``mask_logits`` is ``(prompts, H, W)`` and ``existence_logits`` is ``(prompts,)``.
     Returns the gated mask probabilities ``(prompts, H, W)`` and the existence
@@ -135,7 +146,7 @@ def segment_image(
 ) -> ImageSegmentation:
     """Port of upstream's ``predict_image``: existence-gated per-prompt probability
     maps on the original image size. Upstream applies no slice NMS or class merge
-    here (that is specific to the multi-slice 3D CLI's ``postprocess``).
+    here (that is specific to the multi-slice 3D CLI).
 
     ``image`` is expected to contain uint8 ``(H, W)`` or ``(H, W, 3)`` display
     intensities (0..255); this boundary checks shape but not dtype or range. It

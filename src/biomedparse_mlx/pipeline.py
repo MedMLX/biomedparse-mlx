@@ -26,34 +26,22 @@ if TYPE_CHECKING:
     from biomedparse_mlx.model import BioMedParse
 
 
-def postprocess(
-    masks: mx.array,
-    existence: mx.array,
-    labels: tuple[int, ...],
-    threshold: float,
+def merge_masks(
+    masks: mx.array, scores: mx.array, labels: tuple[int, ...], threshold: float
 ) -> mx.array:
     """Batched slice NMS and background-aware merging, following upstream's threshold rules.
 
-    Mask logits have (prompts, batch, height, width) axes and existence logits
+    Mask logits have (prompts, batch, height, width) axes and existence probabilities
     have (prompts, batch) axes. Return uint16 labels shaped (batch, height,
     width), with zero for background and foreground IDs taken from ``labels``.
 
-    With one prompt, a slice keeps the mask when sigmoid(existence) is strictly
+    With one prompt, a slice keeps the mask when its score is strictly
     above ``threshold``. With several, prompts are visited in descending existence
     score; one is kept when its score is at least ``threshold``, its mask (sigmoid
     above 0.5) is non-empty, and its IoU with every previously kept prompt in that
     order is at most 0.5. Each pixel then takes the kept prompt with the highest mask
     probability, or background unless that probability exceeds 0.5.
     """
-    import mlx.core as mx
-
-    return _merge_masks(masks, mx.sigmoid(existence), labels, threshold)
-
-
-def _merge_masks(
-    masks: mx.array, scores: mx.array, labels: tuple[int, ...], threshold: float
-) -> mx.array:
-    """Share the existence probabilities between semantic masks, edges and export."""
     import mlx.core as mx
 
     probabilities = mx.sigmoid(masks)
@@ -99,7 +87,7 @@ def _resize_prompt_logits(raw: mx.array, batch: int, count: int, image_size: int
     """Reshape a flat ``(batch*count, h, w)`` prediction into ``(count, batch, size, size)``.
 
     The flat axis is image-major, prompt-minor. The result has the layout
-    ``postprocess`` expects, with bicubic antialiased resizing to the model's square
+    ``merge_masks`` expects, with bicubic antialiased resizing to the model's square
     size; shared by the mask and edge channels."""
     import mlx.core as mx
 
@@ -216,7 +204,7 @@ def segment_volume(
     Each square-padded slice batch is bicubically resized to the model size as
     upstream's ``process_input`` does with ``F.interpolate``. A uint8 volume (the
     upstream NPZ format) takes Torch's uint8 kernel, which rounds and clamps to
-    0..255 after each axis (``resize_uint8_bicubic``). Any other dtype is resized
+    0..255 after each axis (``resize_uint8_bicubic_array``). Any other dtype is resized
     in float32 and cast to int32 and back, as upstream's ``.int()`` does; that
     resize can overshoot 0..255 and the cast does not clip it.
 
@@ -282,14 +270,14 @@ def segment_volume(
         logits = _resize_prompt_logits(prediction.mask_logits, batch, count, config.image_size)
         existence = mx.reshape(prediction.existence_logits, (batch, count)).T
         probabilities = mx.sigmoid(existence)
-        merged = _merge_masks(logits, probabilities, label_ids, existence_threshold)
+        merged = merge_masks(logits, probabilities, label_ids, existence_threshold)
         if edges is None:
             evaluate(merged, probabilities)
         else:
             edge_logits = _resize_prompt_logits(
                 prediction.edge_logits, batch, count, config.image_size
             )
-            merged_edges = _merge_masks(edge_logits, probabilities, label_ids, existence_threshold)
+            merged_edges = merge_masks(edge_logits, probabilities, label_ids, existence_threshold)
             evaluate(merged, probabilities, merged_edges)
             edges[start:stop] = np.asarray(merged_edges)
         labels[start:stop] = np.asarray(merged)

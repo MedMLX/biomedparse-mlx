@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -41,8 +40,6 @@ type CtSite = Literal["abdomen", "lung", "pelvis", "liver", "colon", "pancreas"]
 
 _MODALITIES: tuple[ModalityName, ...] = ("ct", "other")
 _CT_SITES: tuple[CtSite, ...] = ("abdomen", "colon", "liver", "lung", "pancreas", "pelvis")
-_REF_VOXELS = 768 * 768 * 101
-_REF_PROMPTS = 4
 
 
 MODEL: ModelDeclaration = {
@@ -53,7 +50,7 @@ MODEL: ModelDeclaration = {
     "validate_arguments": "biomedparse_mlx.medmlx:validate_arguments",
     "estimate_peak_bytes": "biomedparse_mlx.medmlx:estimate_peak_bytes",
     "cohort": "biomedparse_mlx.medmlx:load_model",
-    # Measured MLX peak for four prompts on a 768x768x101 abdominal CT; larger inputs need more.
+    # Measured MLX peak for four prompts on a 768x768x101 abdominal CT with two slices per batch.
     "peak_memory_gb": 3.9,
     "summary": "Text-guided 3D segmentation with native MLX and slice existence classification.",
     "example_arguments": {
@@ -93,34 +90,9 @@ def estimate_peak_bytes(
     shape = images[0]["shape"]
     if len(shape) != 3 or not all(type(n) is int and 0 < n < 2**31 for n in shape):
         return None
-    slice_batch = arguments.get("slice_batch_size", 2)
-    if type(slice_batch) is not int or slice_batch < 1:
-        return None
-    prompt_count = 1
-    if "prompt" in arguments:
-        raw_prompt = arguments["prompt"]
-        if isinstance(raw_prompt, str):
-            prompt_count = 1
-        elif isinstance(raw_prompt, list):
-            items = cast(list[object], raw_prompt)
-            if not items or not all(isinstance(item, str) for item in items):
-                return None
-            prompt_count = len(items)
-        else:
-            return None
-    prompt_batch = arguments.get("prompt_batch_size")
-    if prompt_batch is None:
-        active_prompts = prompt_count
-    elif type(prompt_batch) is int and prompt_batch >= 1:
-        active_prompts = min(prompt_count, prompt_batch)
-    else:
-        return None
-    voxels = math.prod(shape)
-    # Keep the measured 4-prompt 768x768x101 peak as a floor; add float32 volume and
-    # active-prompt probability buffers above that reference working set.
-    extra_volume = 2 * max(0, voxels - _REF_VOXELS)
-    extra_prompts = max(0, active_prompts * voxels - _REF_PROMPTS * _REF_VOXELS)
-    return reference_peak_bytes + 4 * (extra_volume + extra_prompts)
+    # The measured peak covers the reference batch. Volume depth determines
+    # how many batches run, not the size of the model's working set.
+    return reference_peak_bytes
 
 
 def validate_arguments(
@@ -209,18 +181,9 @@ def _parse_modality(
     modality: ModalityName | None, ct_site: CtSite | None
 ) -> tuple[Modality, str | None]:
     """Validate the raw-input windowing options; ``modality`` is required here."""
-    from medmlx_core.errors import InvalidInputError
+    from biomedparse_mlx.preprocessing import Modality
 
-    from biomedparse_mlx.preprocessing import CT_WINDOWS, Modality
-
-    checked = _check_modality(modality, ct_site)
-    try:
-        parsed = Modality(checked)
-    except ValueError as error:
-        raise InvalidInputError('modality must be "ct" or "other"') from error
-    if parsed is Modality.CT and ct_site not in CT_WINDOWS:
-        raise InvalidInputError(f'ct_site must be one of {sorted(CT_WINDOWS)} for modality="ct"')
-    return parsed, ct_site
+    return Modality(_check_modality(modality, ct_site)), ct_site
 
 
 WEIGHTS_NAME = "biomedparse-v2.safetensors"
@@ -382,7 +345,12 @@ def _run_3d(
     from medmlx_core.volumes import write_volume
 
     from biomedparse_mlx.pipeline import segment_volume
-    from biomedparse_mlx.volume import load_nifti_volume, load_volume, volume_geometry
+    from biomedparse_mlx.volume import (
+        load_nifti_volume,
+        load_volume,
+        restore_nifti_result,
+        volume_geometry,
+    )
 
     if windowing is not None:
         volume, affine = load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
@@ -401,6 +369,9 @@ def _run_3d(
         precision=precision,
         network=network,
     )
+    slice_axis = volume_geometry(volume).axis
+    if affine is not None:
+        result, slice_axis = restore_nifti_result(result, slice_axis, affine)
     arrays: dict[str, NDArray[np.generic]] = {
         "segs": result.labels,
         "existence": result.existence_probabilities,
@@ -421,7 +392,7 @@ def _run_3d(
         perf_counter() - started,
         instance_segmentation,
         prompt_batch_size=prompt_batch_size,
-        slice_axis=volume_geometry(volume).axis,
+        slice_axis=slice_axis,
     )
     nifti: dict[str, Callable[[Path], None]] = {}
     if affine is not None:
@@ -551,9 +522,14 @@ def run(
     )
     if weights_path is None:
         from medmlx_core.runtime import import_mlx
+        from medmlx_core.volumes import read_volume
+        from medmlx_core.weights import cached_weights
 
         from biomedparse_mlx.precision import request_precision
 
+        # Only decode twice when a first-time download is at stake.
+        if case.is_nifti and cached_weights(model_config().id) is None:
+            read_volume(case.source, role="image_path", dtype=None)
         request_precision(parsed_precision)
         import_mlx()
     weights, tokenizer = assets or _assets(None)
@@ -785,6 +761,10 @@ def _check_case(
         instance_segmentation=instance_segmentation,
     )
     windowing = _parse_modality(modality, ct_site) if is_nifti or is_dicom else None
+    if is_nifti:
+        from medmlx_core.volumes import inspect_volume
+
+        inspect_volume(source, dtype=None)
     return _Case(source, prompts, is_nifti, is_2d, windowing)
 
 

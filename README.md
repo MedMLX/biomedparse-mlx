@@ -79,8 +79,8 @@ with load_model() as model:
 
 | Argument | Meaning |
 | --- | --- |
-| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (8-bit PNG, JPEG, BMP or TIFF, or DICOM) |
-| `prompt` | One text prompt or a list of them |
+| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (single-frame 8-bit PNG, JPEG, BMP or TIFF in EXIF display orientation, or a DICOM slice) |
+| `prompt` | One text prompt or a list. BioMedParse warns and truncates prompts longer than 77 tokens, including the start and end tokens |
 | `output_dir` | Directory for the outputs; created if missing |
 | `labels` | Distinct label per prompt, 1 to 65535; defaults to 1, 2, … in prompt order |
 | `modality`, `ct_site` | Required for raw NIfTI and DICOM: `"ct"` with a site (abdomen, lung, pelvis, liver, colon or pancreas), or `"other"` |
@@ -109,7 +109,7 @@ with load_model() as model:
 
 | Topic | Behavior |
 | :--- | :--- |
-| Slicing axis | Upstream's shape rule picks it from the array shape alone: axis 0 when axes 1 and 2 differ by less than 50% of their mean, otherwise the shortest axis. A 512×512×N NIfTI with N of 308 or more is cut along axis 0, not axially. `slice_axis` in `run.json` names it, and `existence` indexes it |
+| Slicing axis | NIfTI volumes are oriented to Z, Y, X before windowing. NumPy arrays keep their supplied order. The model slices along the first axis when the last two sizes differ by less than half their mean, otherwise along the shortest axis. `slice_axis` and `existence` follow the original input grid |
 | Blank slices | A slice that is constant after the CT window, or has no positive intensities for another modality, becomes zeros. A volume or 2D image with no intensity range at all is rejected |
 | 2D images | The released checkpoint is trained for 3D modalities, so 2D accuracy is not established |
 | Reproducibility | Keep the seed, backend, prompt order, image shape and batch settings fixed. MLX and Torch use different random streams |
@@ -146,6 +146,8 @@ Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/d
 ```sh
 uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe biomedparse-v2
+medmlx run biomedparse-v2 image_path=scan.nii.gz modality=ct ct_site=abdomen \
+  'prompt=Visualization of the liver in abdominal CT imaging' output_dir=biomedparse
 ```
 
 ## License

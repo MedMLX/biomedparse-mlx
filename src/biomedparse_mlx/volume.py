@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from biomedparse_mlx.ontology import Volume, VolumeGeometry
+from biomedparse_mlx.ontology import Segmentation, Volume, VolumeGeometry
 from biomedparse_mlx.preprocessing import Modality, normalize_volume_slices
 
 
@@ -47,19 +47,23 @@ def axis_from_shape(shape: tuple[int, int, int]) -> int:
     return 0 if ratio < 0.5 else int(np.argmin(shape))
 
 
+def _nifti_orientation(
+    affine: NDArray[np.float64],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Map each file axis to the model axis and identify reversed file axes."""
+    from medmlx_core.transforms import orientation_transform
+
+    transform = orientation_transform(affine, "SAR")
+    return tuple(map(int, transform[:, 0])), tuple(i for i in range(3) if transform[i, 1] < 0)
+
+
 def load_nifti_volume(
     path: Path, *, modality: Modality, ct_site: str | None
 ) -> tuple[Volume, NDArray[np.float64]]:
     """Load a raw-intensity NIfTI volume and apply upstream's per-slice windowing.
 
-    Upstream never reorients by affine for this 3D pipeline (only its separate
-    single-slice ``read_nifti`` utility takes an explicit ``HW_index``); the
-    slicing axis is chosen the same way as the rest of this package, by shape.
-    Returns the modality-normalized ``Volume`` (float32 in 0..255, same array
-    shape and axis order as the file) plus the source affine expressed in mm, so a
-    caller can write labels on the same physical grid with
-    ``medmlx_core.volumes.write_volume``. Unspecified spatial units are assumed to
-    be mm; meters and microns are converted.
+    The model sees (Z, Y, X) in superior, anterior, right order. Return the
+    original affine in millimeters for restoring predictions to the file grid.
 
     Raises:
         InvalidInputError: ``path`` is missing, or ``medmlx_core.volumes.read_volume``
@@ -72,10 +76,32 @@ def load_nifti_volume(
     # copy: each windowed slice is converted to float64 separately, which gives the
     # same values as converting the whole volume first.
     image = read_volume(path, role="image_path", dtype=None)
-    data, affine = image.data, image.affine
+    # Reorder and flip views before windowing, without resampling oblique grids.
+    order, flips = _nifti_orientation(image.affine)
+    data = np.flip(image.data, flips).transpose(np.argsort(order))
     axis = axis_from_shape((data.shape[0], data.shape[1], data.shape[2]))
     normalized = normalize_volume_slices(data, axis, modality=modality, ct_site=ct_site)
-    return Volume(normalized), affine
+    return Volume(normalized), image.affine
+
+
+def restore_nifti_result(
+    result: Segmentation, axis: int, affine: NDArray[np.float64]
+) -> tuple[Segmentation, int]:
+    """Undo the model orientation for every output, including per-slice scores."""
+    order, flips = _nifti_orientation(affine)
+    source_axis = order.index(axis)
+
+    def restore(values: NDArray[np.uint16]) -> NDArray[np.uint16]:
+        return np.flip(values.transpose(order), flips)
+
+    scores = result.existence_probabilities
+    return Segmentation(
+        restore(result.labels),
+        scores[:, ::-1] if source_axis in flips else scores,
+        result.prompts,
+        result.backend,
+        None if result.instances is None else restore(result.instances),
+    ), source_axis
 
 
 def square_padding(height: int, width: int) -> tuple[tuple[int, int], tuple[int, int]]:

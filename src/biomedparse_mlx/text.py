@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import mlx.core as mx
@@ -119,6 +120,12 @@ def tokenize(
     tokenizer.enable_truncation(max_length=config.text_context)
     tokenizer.enable_padding(length=config.text_context, pad_id=eos, pad_token="<|endoftext|>")
     encoded = tokenizer.encode_batch([p.text for p in prompts])
+    if any(e.overflowing for e in encoded):
+        warnings.warn(
+            f"BioMedParse prompt truncated to {config.text_context} tokens "
+            "(including special tokens).",
+            stacklevel=2,
+        )
     ids = np.array([e.ids for e in encoded], dtype=np.int32)
     if ids.shape != (len(prompts), config.text_context):
         raise ValueError("Tokenizer returned an unexpected sequence length")

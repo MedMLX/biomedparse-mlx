@@ -105,7 +105,6 @@ ban-relative-imports = "all"
 "typing_extensions.Any" = {msg = "Use a precise type and parse untyped values at the boundary."}
 
 [tool.hatch.build.targets.sdist]
-exclude = ["AGENTS.md", "CLAUDE.md", ".claude", ".codex", ".cursor"]
 only-include = [
   "src/biomedparse_mlx",
   "pyproject.toml",
