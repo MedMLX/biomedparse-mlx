@@ -30,6 +30,9 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -143,11 +146,21 @@ take `--overwrite` or `--no-overwrite`.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `biomedparse-v2` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor biomedparse-v2
 medmlx describe biomedparse-v2
+```
+
+Read the label map from the `segs` array in `outputs/cli-liver/segmentation.npz`.
+
+```sh
 medmlx run biomedparse-v2 image_path=scan.nii.gz modality=ct ct_site=abdomen \
-  'prompt=Visualization of the liver in abdominal CT imaging' output_dir=biomedparse
+  'prompt=Visualization of the liver in abdominal CT imaging' 'labels:=[6]' \
+  output_dir=outputs/cli-liver
 ```
 
 ## License
