@@ -79,7 +79,7 @@ with load_model() as model:
 
 | Argument | Meaning |
 | --- | --- |
-| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (PNG, JPEG, BMP, TIFF or DICOM) |
+| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (8-bit PNG, JPEG, BMP or TIFF, or DICOM) |
 | `prompt` | One text prompt or a list of them |
 | `output_dir` | Directory for the outputs; created if missing |
 | `labels` | Distinct label per prompt, 1 to 65535; defaults to 1, 2, … in prompt order |

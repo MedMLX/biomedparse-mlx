@@ -42,14 +42,16 @@ def load_2d_image(path: Path) -> NDArray[np.uint8]:
 
     Raises:
         FileNotFoundError: ``path`` is not a file.
-        ValueError: The image mode is not L, RGB, RGBA or P.
+        ValueError: The image mode is not L, RGB, RGBA or P, or the file stores more
+            than 8 bits per channel.
     """
+    from medmlx_core.images import exceeds_8_bits
     from PIL import Image
 
     if not path.is_file():
         raise FileNotFoundError(f"Input image not found: {path}")
     with Image.open(path) as handle:
-        if handle.mode not in ("L", "RGB", "RGBA", "P"):
+        if exceeds_8_bits(handle) or handle.mode not in ("L", "RGB", "RGBA", "P"):
             raise ValueError("Preprocess medical intensities into an 8-bit L or RGB image first.")
         converted = handle.convert("L" if handle.mode == "L" else "RGB")
         return np.asarray(converted, dtype=np.uint8)

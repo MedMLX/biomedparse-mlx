@@ -13,6 +13,7 @@ from medmlx_core.volumes import read_volume
 from numpy.typing import NDArray
 from PIL import Image
 
+from biomedparse_mlx.image2d import load_2d_image
 from biomedparse_mlx.preprocessing import (
     CT_WINDOWS,
     Modality,
@@ -181,3 +182,14 @@ def test_blank_slice_normalizes_to_zeros(modality: Modality, site: str | None) -
         normalize_volume_slices(np.zeros_like(volume), 0, modality=modality, ct_site=site)
     with pytest.raises(ValueError, match="no intensity range"):
         normalize_intensity_slice(volume[2], modality=modality, ct_site=site)
+
+
+def test_load_2d_image_refuses_16_bit_color(tmp_path: Path) -> None:
+    """Pillow opens 16-bit color as RGB and keeps only the high byte."""
+    path = tmp_path / "color16.png"
+    path.write_bytes(bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000011002000000c0e78f9d"
+        "0000000f49444154789c63103209ab98b507000627026b0eded57a0000000049454e44ae426082"
+    ))
+    with pytest.raises(ValueError, match="8-bit"):
+        load_2d_image(path)
