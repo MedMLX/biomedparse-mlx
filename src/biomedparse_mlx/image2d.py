@@ -166,20 +166,14 @@ def segment_image(
     if min(height, width) < 1:
         raise ValueError("Image dimensions must be positive")
     parsed_precision = parse_precision(precision)
-    from medmlx_core.runtime import import_mlx
+    from medmlx_core.precision_tiers import prepare_runtime
 
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.model import load_network, require_finite_prediction
-    from biomedparse_mlx.precision import (
-        check_matmul_precision,
-        request_precision,
-    )
     from biomedparse_mlx.resize import ResizeMode, resize
     from biomedparse_mlx.text import encode_prompts
 
-    request_precision(parsed_precision)
-    mx = import_mlx()
-    check_matmul_precision(parsed_precision)
+    mx = prepare_runtime(parsed_precision)
     config = model_config() if config is None else config
     model = (
         load_network(weights_path, config, precision=parsed_precision)

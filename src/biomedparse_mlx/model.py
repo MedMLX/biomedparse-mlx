@@ -55,18 +55,12 @@ class BioMedParse(nn.Module):
 
     def __init__(self, config: ModelConfig, *, precision: Precision = "source-fp32") -> None:
         """Build the image backbone and segmentation head for the configuration."""
-        from medmlx_core.runtime import import_mlx
+        from medmlx_core.precision_tiers import prepare_runtime
 
-        from biomedparse_mlx.precision import (
-            apply_precision_policy,
-            check_matmul_precision,
-            request_precision,
-        )
+        from biomedparse_mlx.precision import apply_precision_policy
 
         parsed = parse_precision(precision)
-        request_precision(parsed)
-        import_mlx()
-        check_matmul_precision(parsed)
+        prepare_runtime(parsed)
         super().__init__()
         self.backbone = FocalNet(config)
         self.sem_seg_head = MaskFormerHead(config)

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, cast
 # MedMLX resolves path annotations at runtime when parsing CLI arguments.
 from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.files import PathLike
+from medmlx_core.loaded_model import LoadedModel
 
 from biomedparse_mlx.ontology import (
     DICOM_SUFFIXES,
@@ -30,7 +31,6 @@ if TYPE_CHECKING:
 
     import numpy as np
     from medmlx_core.outputs import Artifact, OutputLabel
-    from medmlx_core.typing import MlxRuntime
     from numpy.typing import NDArray
 
     from biomedparse_mlx.model import BioMedParse
@@ -572,7 +572,7 @@ def run(
     )
 
 
-class BiomedParseModel:
+class BiomedParseModel(LoadedModel["BioMedParse"]):
     """One loaded BiomedParse network reused for serial inputs until :meth:`close`.
 
     The image encoder, text encoder and decoder load once, for one ``precision``;
@@ -582,32 +582,25 @@ class BiomedParseModel:
     is cleared after each call. ``weights_revision`` is read at loading.
     """
 
+    label = "BiomedParse model"
+
     def __init__(
         self, *, weights_path: PathLike | None = None, precision: Precision = "source-fp32"
     ) -> None:
         """Admit and load the model folder, raising like :func:`run`."""
-        from medmlx_core.runtime import import_mlx
+        from medmlx_core.precision_tiers import prepare_runtime
         from medmlx_core.weights import weights_revision
 
         from biomedparse_mlx.model import load_network
-        from biomedparse_mlx.precision import (
-            check_matmul_precision,
-            request_precision,
-        )
 
         parsed = parse_precision(precision)
-        request_precision(parsed)
-        mx = import_mlx()
-        check_matmul_precision(parsed)
+        mx = prepare_runtime(parsed)
         weights, tokenizer = _assets(weights_path)
-        self._mx: MlxRuntime = mx
         self._precision: Precision = precision
         self._weights = weights
         self._tokenizer = tokenizer
         self._revision = weights_revision(weights.parent)
-        self._network: BioMedParse | None = load_network(
-            weights, model_config(), precision=parsed
-        )
+        super().__init__(load_network(weights, model_config(), precision=parsed), mx)
 
     def run(
         self,
@@ -632,9 +625,7 @@ class BiomedParseModel:
         """
         from medmlx_core.files import output_targets
 
-        network = self._network
-        if network is None:
-            raise RuntimeError("BiomedParse model is closed")
+        network = self.network
         case = _check_case(
             image_path=image_path,
             prompt=prompt,
@@ -673,19 +664,6 @@ class BiomedParseModel:
             # Return this case's freed buffers so the next case starts from the
             # resident weights alone, as a one-shot run in a new process would.
             self._mx.clear_cache()
-
-    def close(self) -> None:
-        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
-        self._network = None
-        self._mx.clear_cache()
-
-    def __enter__(self) -> BiomedParseModel:
-        """Return this model for a ``with`` block that closes it on exit."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Close the model."""
-        self.close()
 
 
 def load_model(

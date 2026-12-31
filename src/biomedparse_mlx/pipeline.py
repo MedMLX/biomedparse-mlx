@@ -236,20 +236,14 @@ def segment_volume(
     if not prompts or len({p.label for p in prompts}) != len(prompts):
         raise ValueError("At least one prompt with distinct labels is required")
     parsed_precision = parse_precision(precision)
-    from medmlx_core.runtime import import_mlx
+    from medmlx_core.precision_tiers import prepare_runtime
 
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.model import load_network, require_finite_prediction
-    from biomedparse_mlx.precision import (
-        check_matmul_precision,
-        request_precision,
-    )
     from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic_array
     from biomedparse_mlx.text import encode_prompts
 
-    request_precision(parsed_precision)
-    mx = import_mlx()
-    check_matmul_precision(parsed_precision)
+    mx = prepare_runtime(parsed_precision)
     config = model_config() if config is None else config
     if instance_segmentation and config.edge_queries < 1:
         raise ValueError("instance_segmentation requires a model with edge_queries >= 1")
