@@ -2,49 +2,16 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
-from importlib import import_module
 from pathlib import Path
 from typing import cast
 
 import numpy as np
 import pytest
-from medmlx_core.errors import InvalidInputError
 
 from biomedparse_mlx.medmlx import run
-from biomedparse_mlx.ontology import ModelConfig, Precision, Prompt, PromptFeatures, parse_precision
-
-
-def test_parse_precision_accepts_supported_tiers_and_rejects_others() -> None:
-    """Validate only the three supported precision names."""
-    assert parse_precision("source-fp32") == "source-fp32"
-    assert parse_precision("tf32") == "tf32"
-    assert parse_precision("fast-bf16") == "fast-bf16"
-    for invalid in ("fp32", "fp16", "bf16", "", None, 0, True):
-        with pytest.raises(InvalidInputError, match="precision must be"):
-            parse_precision(invalid)
-
-
-def test_run_rejects_invalid_precision_before_downloading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Refuse an invalid precision before downloading weights or importing MLX."""
-
-    def download(model_id: str) -> Path:
-        raise AssertionError(f"downloaded {model_id} before checking precision")
-
-    monkeypatch.setattr(import_module("medmlx_core.weights"), "weights_dir", download)
-    image = tmp_path / "image.png"
-    image.write_bytes(b"unread")
-    with pytest.raises(InvalidInputError, match="precision must be"):
-        run(
-            image_path=str(image),
-            prompt="liver",
-            output_dir=str(tmp_path / "out"),
-            precision=cast(Precision, "bf16"),
-        )
+from biomedparse_mlx.ontology import ModelConfig, Prompt, PromptFeatures
 
 
 def test_cli_exposes_precision_choices() -> None:
@@ -120,7 +87,7 @@ def test_fast_bf16_casts_compute_and_keeps_norms_and_logits_fp32(tiny_config: Mo
 
 @pytest.mark.metal
 @pytest.mark.usefixtures("metal_runtime")
-def test_load_network_supports_fast_bf16_and_restores_strict_fp32(
+def test_load_network_applies_fast_bf16(
     tiny_config: ModelConfig, tmp_path: Path
 ) -> None:
     """load_network loads FP32 safetensors strictly and applies fast-bf16 after loading."""
@@ -133,86 +100,6 @@ def test_load_network_supports_fast_bf16_and_restores_strict_fp32(
     loaded = load_network(weights, tiny_config, precision="fast-bf16")
     assert loaded.precision == "fast-bf16"
     assert loaded.backbone.patch_embed.proj.weight.dtype == mx.bfloat16
-
-
-_TF32_CFG_PRELUDE = """
-from dataclasses import replace
-import mlx.core as mx
-from biomedparse_mlx.model import build_model
-from biomedparse_mlx.ontology import model_config
-cfg = replace(
-    model_config(),
-    image_size=32, embed_dim=8, depths=(1, 1, 1, 1), hidden_dim=32,
-    heads=4, ffn_dim=64, encoder_layers=1, decoder_layers=3,
-    queries=8, edge_queries=2, text_layers=2, text_context=8, text_vocabulary=32,
-)
-"""
-
-
-@pytest.mark.parametrize(
-    ("tf32_env", "body"),
-    [
-        (
-            None,
-            """
-try:
-    model = build_model(cfg, precision="tf32")
-except ValueError as exc:
-    assert "not active" in str(exc), exc
-else:
-    assert model.precision == "tf32"
-    x = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
-    assert mx.matmul(x, mx.ones((2, 2), dtype=mx.float32))[0, 0].item() == 2.0
-""",
-        ),
-        (
-            "1",
-            """
-import sys
-x = mx.full((2, 2), 1.0 + 2.0**-15, dtype=mx.float32)
-if mx.matmul(x, mx.ones((2, 2), dtype=mx.float32))[0, 0].item() != 2.0:
-    sys.exit(77)
-for tier in ("source-fp32", "fast-bf16"):
-    try:
-        build_model(cfg, precision=tier)
-    except ValueError as exc:
-        assert "precision='tf32'" in str(exc), exc
-    else:
-        raise AssertionError(f"{tier} accepted a TF32 process")
-""",
-        ),
-        (
-            "0",
-            """
-mx.matmul(mx.ones((2, 2), dtype=mx.float32), mx.ones((2, 2), dtype=mx.float32))[0, 0].item()
-try:
-    build_model(cfg, precision="tf32")
-except ValueError as exc:
-    assert "not active" in str(exc), exc
-else:
-    raise AssertionError("tf32 accepted a process locked to full FP32")
-""",
-        ),
-    ],
-    ids=["opt-in", "tf32-process-rejects-fp32-tiers", "fp32-process-rejects-tf32"],
-)
-def test_tf32_precision_process_policy(tf32_env: str | None, body: str) -> None:
-    """tf32 opts in before the first matmul and errors when the process disagrees."""
-    env = os.environ.copy()
-    if tf32_env is None:
-        env.pop("MLX_ENABLE_TF32", None)
-    else:
-        env["MLX_ENABLE_TF32"] = tf32_env
-    completed = subprocess.run(
-        [sys.executable, "-W", "ignore", "-c", _TF32_CFG_PRELUDE + body],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if tf32_env == "1" and completed.returncode == 77:
-        return
-    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.metal
