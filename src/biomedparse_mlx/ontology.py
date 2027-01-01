@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import math
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 from medmlx_core.precision_tiers import (
     PRECISIONS as PRECISIONS,
@@ -44,11 +43,6 @@ class ModelConfig:
     id: str
     source_repo: str
     source_revision: str
-    checkpoint_repo: str
-    checkpoint_revision: str
-    checkpoint_filename: str
-    tokenizer_repo: str
-    tokenizer_revision: str
     image_size: int
     embed_dim: int
     depths: tuple[int, ...]
@@ -70,146 +64,24 @@ class ModelConfig:
     sample_ratio: float
     base_temperature: float
 
-    def __post_init__(self) -> None:
-        """Reject invalid dimensions, normalization values and sampling parameters."""
-        strings = (
-            self.id,
-            self.source_repo,
-            self.source_revision,
-            self.checkpoint_repo,
-            self.checkpoint_revision,
-            self.checkpoint_filename,
-            self.tokenizer_repo,
-            self.tokenizer_revision,
-        )
-        if not all(isinstance(cast(object, value), str) and value for value in strings):
-            raise ValueError("Model identifier fields must be nonempty strings")
-        positive = (
-            self.image_size,
-            self.embed_dim,
-            self.hidden_dim,
-            self.heads,
-            self.ffn_dim,
-            self.focal_levels,
-            self.focal_window,
-            self.encoder_layers,
-            self.decoder_layers,
-            self.queries,
-            self.text_layers,
-            self.text_context,
-            self.text_vocabulary,
-        )
-        if (
-            not all(type(v) is int for v in (*positive, self.edge_queries))
-            or min(positive) < 1
-            or len(self.depths) != 4
-            or not all(type(d) is int and d > 0 for d in self.depths)
-        ):
-            raise ValueError("BioMedParse requires positive dimensions and four backbone stages")
-        if self.hidden_dim % self.heads or self.hidden_dim % 32 or self.hidden_dim % 4:
-            raise ValueError("hidden_dim must be divisible by heads, 32 groups, and 4")
-        if not 0 <= self.edge_queries < self.queries:
-            raise ValueError("edge_queries must leave at least one segmentation query")
-        if len(self.pixel_mean) != 3 or len(self.pixel_std) != 3 or min(self.pixel_std) <= 0:
-            raise ValueError("Three pixel means and positive standard deviations are required")
-        if not 0 < self.sample_ratio <= 1 or self.base_temperature <= 0:
-            raise ValueError("Invalid Boltzmann sampling parameters")
-        real_values = (
-            *self.pixel_mean,
-            *self.pixel_std,
-            self.mask_threshold,
-            self.sample_ratio,
-            self.base_temperature,
-        )
-        if not all(type(v) in (int, float) and math.isfinite(v) for v in real_values):
-            raise ValueError("Model numeric properties must be finite real values")
-
     @property
     def channels(self) -> tuple[int, ...]:
         """Backbone stage widths: ``embed_dim`` doubled at each of the four stages."""
         return tuple(self.embed_dim * 2**i for i in range(4))
 
 
-def _integer(value: object, name: str) -> int:
-    """Require an exact integer from the model definition, excluding booleans."""
-    if type(value) is not int:
-        raise ValueError(f"{name} must be an integer")
-    return value
-
-
-def _string(value: object, name: str) -> str:
-    """Require a string field from the model definition."""
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"{name} must be a nonempty string")
-    return value
-
-
-def _real(value: object, name: str) -> float:
-    """Convert an integer or float field to float, excluding booleans."""
-    if type(value) not in (int, float):
-        raise ValueError(f"{name} must be a real number")
-    # The exact-type check rejects JSON booleans, which otherwise are integers.
-    return float(cast(int | float, value))
-
-
-def _integer_tuple(value: object, name: str) -> tuple[int, ...]:
-    """Parse a JSON list of exact integers as a tuple."""
-    if not isinstance(value, list):
-        raise ValueError(f"Invalid {name} in model definition")
-    return tuple(_integer(item, name) for item in cast(list[object], value))
-
-
-def _real_tuple(value: object, name: str) -> tuple[float, ...]:
-    """Parse a JSON list of real values as a float tuple."""
-    if not isinstance(value, list):
-        raise ValueError(f"Invalid {name} in model definition")
-    return tuple(_real(item, name) for item in cast(list[object], value))
-
-
-def parse_model_config(raw: object) -> ModelConfig:
-    """Validate decoded JSON fields before constructing the domain configuration."""
-    if not isinstance(raw, dict):
-        raise ValueError("Model definition fields do not match ModelConfig")
-    values = cast(dict[object, object], raw)
-    if set(values) != {field.name for field in fields(ModelConfig)}:
-        raise ValueError("Model definition fields do not match ModelConfig")
-    return ModelConfig(
-        id=_string(values["id"], "id"),
-        source_repo=_string(values["source_repo"], "source_repo"),
-        source_revision=_string(values["source_revision"], "source_revision"),
-        checkpoint_repo=_string(values["checkpoint_repo"], "checkpoint_repo"),
-        checkpoint_revision=_string(values["checkpoint_revision"], "checkpoint_revision"),
-        checkpoint_filename=_string(values["checkpoint_filename"], "checkpoint_filename"),
-        tokenizer_repo=_string(values["tokenizer_repo"], "tokenizer_repo"),
-        tokenizer_revision=_string(values["tokenizer_revision"], "tokenizer_revision"),
-        image_size=_integer(values["image_size"], "image_size"),
-        embed_dim=_integer(values["embed_dim"], "embed_dim"),
-        depths=_integer_tuple(values["depths"], "depths"),
-        focal_levels=_integer(values["focal_levels"], "focal_levels"),
-        focal_window=_integer(values["focal_window"], "focal_window"),
-        hidden_dim=_integer(values["hidden_dim"], "hidden_dim"),
-        heads=_integer(values["heads"], "heads"),
-        ffn_dim=_integer(values["ffn_dim"], "ffn_dim"),
-        encoder_layers=_integer(values["encoder_layers"], "encoder_layers"),
-        decoder_layers=_integer(values["decoder_layers"], "decoder_layers"),
-        queries=_integer(values["queries"], "queries"),
-        edge_queries=_integer(values["edge_queries"], "edge_queries"),
-        text_layers=_integer(values["text_layers"], "text_layers"),
-        text_context=_integer(values["text_context"], "text_context"),
-        text_vocabulary=_integer(values["text_vocabulary"], "text_vocabulary"),
-        pixel_mean=_real_tuple(values["pixel_mean"], "pixel_mean"),
-        pixel_std=_real_tuple(values["pixel_std"], "pixel_std"),
-        mask_threshold=_real(values["mask_threshold"], "mask_threshold"),
-        sample_ratio=_real(values["sample_ratio"], "sample_ratio"),
-        base_temperature=_real(values["base_temperature"], "base_temperature"),
-    )
-
-
 @cache
 def model_config() -> ModelConfig:
     """Parse the single packaged model definition; fail on unknown/missing fields."""
-    raw: object = json.loads(files("biomedparse_mlx.data").joinpath("model.json").read_text())
-    return parse_model_config(raw)
+    raw = json.loads(files("biomedparse_mlx.data").joinpath("model.json").read_text())
+    for key in ("depths", "pixel_mean", "pixel_std"):
+        raw[key] = tuple(raw[key])
+    return ModelConfig(**raw)
+
+
+def is_seed(value: object) -> bool:
+    """Return whether MLX's generator accepts ``value`` as a seed: an integer in [0, 2**64)."""
+    return type(value) is int and 0 <= value < 2**64
 
 
 @dataclass(frozen=True, slots=True)

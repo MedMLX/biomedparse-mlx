@@ -9,7 +9,7 @@ import mlx.nn as nn
 
 from biomedparse_mlx.layers import FFN, CrossAttention, SelfAttention, position_encoding
 from biomedparse_mlx.mlx_types import relu
-from biomedparse_mlx.ontology import AttentionReplay, ModelConfig
+from biomedparse_mlx.ontology import ModelConfig
 from biomedparse_mlx.resize import ResizeMode, resize
 from biomedparse_mlx.text import LanguageEncoder
 
@@ -268,65 +268,3 @@ class BoltzFormer(nn.Module):
         disallowed = eligible & (uniform < remaining)
         disallowed = disallowed & ~mx.all(disallowed, axis=-1, keepdims=True)
         return masks, disallowed
-
-    def __call__(
-        self,
-        scales: tuple[mx.array, ...],
-        mask_features: mx.array,
-        text: mx.array,
-        *,
-        sampling: AttentionReplay | None = None,
-        uniforms: tuple[mx.array, ...] | None = None,
-    ) -> tuple[mx.array, mx.array]:
-        """Decode queries against the pixel-decoder scales and prompt tokens.
-
-        Args:
-            scales: Three NHWC feature maps for ``B`` images, coarsest first.
-            mask_features: Finest pixel-decoder features ``(B, h, w, hidden)``.
-            text: Projected prompt tokens ``(B * P, L, hidden)``, image-major: one
-                sequence per image-prompt pair. Image features are shared by the
-                ``P`` prompt rows of their image rather than repeated.
-            sampling: Upstream's sampled attention masks to replay; needs one entry per
-                decoder layer plus one for the final head.
-            uniforms: Pre-drawn uniform fields, one per prediction head; mutually
-                exclusive with ``sampling``.
-
-        Returns:
-            Mask logits ``(B * P, queries, h, w)`` and existence logits ``(B * P, 1)``.
-        """
-        config = self._config
-        if sampling is not None and len(sampling.blocked) != config.decoder_layers + 1:
-            raise ValueError("Sampling replay must include the initial and final prediction heads")
-        if uniforms is not None and (
-            sampling is not None or len(uniforms) != config.decoder_layers + 1
-        ):
-            raise ValueError("Uniform sampling requires one field per head and no blocked replay")
-        batch = mask_features.shape[0]
-        if text.shape[0] % batch:
-            raise ValueError("Prompt rows must be a whole number of prompts per image")
-        prompts = text.shape[0] // batch
-        memory = self.image_memory(scales, mask_features)
-        state = self.initial_state(text)
-        for i in range(config.decoder_layers):
-            _, mask = self.prediction_heads(
-                state.queries,
-                mask_features,
-                memory.sizes[i % 3],
-                i - 1,
-                None if sampling is None else sampling.blocked[i],
-                None if uniforms is None else uniforms[i],
-                prompts=prompts,
-            )
-            state = self.decoder_layer(
-                state, i, self.layer_memory(i, memory), mask, prompts=prompts
-            )
-        masks, _ = self.prediction_heads(
-            state.queries,
-            mask_features,
-            memory.sizes[config.decoder_layers % 3],
-            config.decoder_layers - 1,
-            None if sampling is None else sampling.blocked[-1],
-            None if uniforms is None else uniforms[-1],
-            prompts=prompts,
-        )
-        return masks, self.classifier(state.cls[:, 0])

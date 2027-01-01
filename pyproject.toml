@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "biomedparse-mlx"
-version = "0.4.1"
+version = "0.5.0"
 description = "Segment 3D medical images from text prompts with Microsoft BioMedParse v2 and native MLX"
 readme = "README.md"
 classifiers = [
@@ -40,8 +40,8 @@ authors = [
 ]
 requires-python = ">=3.13,<3.15"
 dependencies = [
-  "medmlx-core[nifti]>=0.3.10,<0.4",
-  "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
+  "medmlx-core[nifti]>=0.3.14,<0.4",
+  "mlx>=0.32.5,<0.34; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "numpy>=2,<3",
   "tokenizers>=0.22,<0.24",
   "pillow>=13,<14",
@@ -51,7 +51,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/README.md"
+Documentation = "https://github.com/MedMLX/biomedparse-mlx/blob/v0.5.0/README.md"
 Repository = "https://github.com/MedMLX/biomedparse-mlx"
 Issues = "https://github.com/MedMLX/biomedparse-mlx/issues"
 Weights = "https://huggingface.co/MedMLX/biomedparse-v2-mlx"
@@ -105,7 +105,6 @@ ban-relative-imports = "all"
 "typing_extensions.Any" = {msg = "Use a precise type and parse untyped values at the boundary."}
 
 [tool.hatch.build.targets.sdist]
-exclude = ["AGENTS.md", "CLAUDE.md", ".claude", ".codex", ".cursor"]
 only-include = [
   "src/biomedparse_mlx",
   "pyproject.toml",

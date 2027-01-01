@@ -111,23 +111,16 @@ def test_resize_uint8_bicubic_preserves_constants_and_range(
     constant: int,
 ) -> None:
     """Uint8 bicubic resizing preserves constant planes and output bounds."""
-    from biomedparse_mlx.mlx_types import evaluate, from_numpy
-    from biomedparse_mlx.resize import resize_uint8_bicubic, resize_uint8_bicubic_array
+    import mlx.core as mx
+
+    from biomedparse_mlx.mlx_types import from_numpy
+    from biomedparse_mlx.resize import resize_uint8_bicubic_array
 
     const_in = np.full((1, src_h, src_w, 3), constant, dtype=np.uint8)
-    const_out = resize_uint8_bicubic(const_in, (tgt_h, tgt_w))
+    const_out = resize_uint8_bicubic_array(from_numpy(const_in), (tgt_h, tgt_w))
     assert const_out.shape == (1, tgt_h, tgt_w, 3)
-    assert const_out.dtype == np.uint8
-    assert bool(np.all(const_out == constant))
-
-    rand_in = (
-        (np.arange(2 * src_h * src_w * 3, dtype=np.int32) * 37 + constant) % 256
-    ).astype(np.uint8).reshape(2, src_h, src_w, 3)
-    rand_out = resize_uint8_bicubic(rand_in, (tgt_h, tgt_w))
-    arr_out = resize_uint8_bicubic_array(from_numpy(rand_in), (tgt_h, tgt_w))
-    evaluate(arr_out)
-    assert rand_out.shape == (2, tgt_h, tgt_w, 3)
-    assert np.array_equal(rand_out, np.array(arr_out, dtype=np.uint8))
+    assert const_out.dtype == mx.uint8
+    assert bool(mx.all(const_out == constant).item())
 
 
 @given(
@@ -178,7 +171,7 @@ def test_postprocess_threshold_continuity_and_branch_consistency(
     from numpy.typing import NDArray
 
     from biomedparse_mlx.mlx_types import evaluate
-    from biomedparse_mlx.pipeline import postprocess
+    from biomedparse_mlx.pipeline import merge_masks
 
     score_arr: NDArray[np.float32] = np.asarray(
         mx.sigmoid(mx.array(existence_logit, dtype=mx.float32)), dtype=np.float32
@@ -190,16 +183,16 @@ def test_postprocess_threshold_continuity_and_branch_consistency(
     mask_prob = float(mask_arr[()])
 
     single_masks = mx.full((1, 1, 4, 4), mask_logit, dtype=mx.float32)
-    single_exist = mx.array([[existence_logit]], dtype=mx.float32)
+    single_exist = mx.array([[score]], dtype=mx.float32)
 
     # Inactive second prompt (below 0.5 mask probability).
     multi_masks = mx.concatenate(
         [single_masks, mx.full((1, 1, 4, 4), -10.0, dtype=mx.float32)], axis=0
     )
-    multi_exist = mx.array([[existence_logit], [-10.0]], dtype=mx.float32)
+    multi_exist = mx.array([[score], [0.0]], dtype=mx.float32)
 
-    at_boundary_1 = postprocess(single_masks, single_exist, (7,), score)
-    at_boundary_2 = postprocess(multi_masks, multi_exist, (7, 9), score)
+    at_boundary_1 = merge_masks(single_masks, single_exist, (7,), score)
+    at_boundary_2 = merge_masks(multi_masks, multi_exist, (7, 9), score)
     evaluate(at_boundary_1, at_boundary_2)
 
     out_1: NDArray[np.uint16] = np.asarray(at_boundary_1, dtype=np.uint16)
@@ -209,8 +202,8 @@ def test_postprocess_threshold_continuity_and_branch_consistency(
     assert int(out_2.max()) == expected_label
 
     if score - delta >= 0.0:
-        below_1 = postprocess(single_masks, single_exist, (7,), score - delta)
-        below_2 = postprocess(multi_masks, multi_exist, (7, 9), score - delta)
+        below_1 = merge_masks(single_masks, single_exist, (7,), score - delta)
+        below_2 = merge_masks(multi_masks, multi_exist, (7, 9), score - delta)
         evaluate(below_1, below_2)
         out_below_1: NDArray[np.uint16] = np.asarray(below_1, dtype=np.uint16)
         out_below_2: NDArray[np.uint16] = np.asarray(below_2, dtype=np.uint16)
@@ -219,8 +212,8 @@ def test_postprocess_threshold_continuity_and_branch_consistency(
 
     # Raising threshold strictly above score rejects foreground in both branches.
     if score + delta <= 1.0:
-        above_1 = postprocess(single_masks, single_exist, (7,), score + delta)
-        above_2 = postprocess(multi_masks, multi_exist, (7, 9), score + delta)
+        above_1 = merge_masks(single_masks, single_exist, (7,), score + delta)
+        above_2 = merge_masks(multi_masks, multi_exist, (7, 9), score + delta)
         evaluate(above_1, above_2)
         assert int(np.asarray(above_1, dtype=np.uint16).max()) == 0
         assert int(np.asarray(above_2, dtype=np.uint16).max()) == 0

@@ -92,20 +92,26 @@ class FocalBlock(nn.Module):
         self.mlp = Mlp(width)
         self.gamma_1 = mx.full((width,), 1e-4)
         self.gamma_2 = mx.full((width,), 1e-4)
-        # Fusing the block's elementwise work is exact; the state stays a live input.
-        self._compiled = compile_array_function(self._apply, inputs=self.state)
+        self.recompile()
 
     def recompile(self) -> None:
-        """Rebuild the compiled residual graph after precision or module updates."""
-        self._compiled = compile_array_function(self._apply, inputs=self.state)
+        """Rebuild the compiled residual graph after precision or module updates.
+
+        Fusing the block's elementwise work is exact. The child modules stay live
+        inputs and the scales are arguments: capturing the block itself would form a
+        cycle that keeps the network allocated until Python's cyclic collection.
+        """
+        norm1, norm2, modulation, mlp = self.norm1, self.norm2, self.modulation, self.mlp
+
+        def apply(values: mx.array, gamma_1: mx.array, gamma_2: mx.array) -> mx.array:
+            values = values + gamma_1 * norm1(modulation(values))
+            return values + gamma_2 * norm2(mlp(values))
+
+        self._compiled = compile_array_function(apply, inputs=[norm1, norm2, modulation, mlp])
 
     def __call__(self, values: mx.array) -> mx.array:
         """Apply scaled, normalized modulation and MLP residuals."""
-        return self._compiled(values)
-
-    def _apply(self, values: mx.array) -> mx.array:
-        values = values + self.gamma_1 * self.norm1(self.modulation(values))
-        return values + self.gamma_2 * self.norm2(self.mlp(values))
+        return self._compiled(values, self.gamma_1, self.gamma_2)
 
 
 class PatchEmbed(nn.Module):

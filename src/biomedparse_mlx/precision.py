@@ -9,7 +9,6 @@ import mlx.nn as nn
 from medmlx_core.precision_tiers import (
     Precision,
     cast_visual_input,
-    check_matmul_precision,
     copy_layer,
     precision_layers,
     request_precision,
@@ -26,7 +25,6 @@ if TYPE_CHECKING:
 __all__ = [
     "apply_precision_policy",
     "cast_visual_input",
-    "check_matmul_precision",
     "request_precision",
 ]
 

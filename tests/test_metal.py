@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -10,7 +12,7 @@ import numpy as np
 import pytest
 from medmlx_core.typing import MlxRuntime
 
-from biomedparse_mlx.ontology import ModelConfig
+from biomedparse_mlx.ontology import ModelConfig, Precision
 from tests.real_images import ct_crop, liver_labels, xray
 from tests.torch_types import from_numpy, interpolate, numpy_float
 
@@ -50,14 +52,16 @@ def test_resize_matches_torch(
 def test_uint8_bicubic_resize_matches_torch_uint8_kernel(source: int, target: int) -> None:
     """Upstream resizes uint8 volumes with Torch's uint8 kernel, which clamps per axis."""
     pytest.importorskip("torch")
-    from biomedparse_mlx.resize import resize_uint8_bicubic
+    from biomedparse_mlx.mlx_types import from_numpy as mlx_from_numpy
+    from biomedparse_mlx.resize import resize_uint8_bicubic_array
 
     base = xray((source, source))
     planes = np.stack([base, base.T, base[::-1]])
     expected = np.asarray(
         interpolate(from_numpy(planes[None]), size=(target, target), mode="bicubic").numpy()
     )[0]
-    actual = resize_uint8_bicubic(planes.transpose(1, 2, 0)[None], (target, target))[0]
+    batch = mlx_from_numpy(planes.transpose(1, 2, 0)[None])
+    actual = np.asarray(resize_uint8_bicubic_array(batch, (target, target)))[0]
     np.testing.assert_array_equal(actual.transpose(2, 0, 1), expected)
 
 
@@ -137,6 +141,27 @@ def test_large_depthwise_conv_matches_mlx_bits(
     np.testing.assert_array_equal(
         np.array(actual).view(np.uint32), np.array(expected).view(np.uint32)
     )
+
+
+@pytest.mark.parametrize("precision", ["source-fp32", "fast-bf16"])
+def test_network_is_freed_with_its_last_reference(
+    tiny_config: ModelConfig, precision: Precision
+) -> None:
+    """A dropped network returns its arrays at once, without a cyclic collection."""
+    import mlx.core as mx
+
+    from biomedparse_mlx.mlx_types import evaluate
+    from biomedparse_mlx.model import build_model
+
+    model = build_model(tiny_config, precision=precision)
+    evaluate(model.encode_images(mx.zeros((1, 32, 32, 3))).masks)
+    blocks = [weakref.ref(block) for stage in model.backbone.layers for block in stage.blocks]
+    gc.disable()
+    try:
+        del model
+        assert [block() for block in blocks] == [None] * len(blocks)
+    finally:
+        gc.enable()
 
 
 def test_prompt_groups_keep_outputs_and_random_stream(tiny_config: ModelConfig) -> None:
@@ -265,7 +290,7 @@ def test_depthwise_and_resize_reject_invalid_shapes_and_bounds() -> None:
     import mlx.core as mx
 
     from biomedparse_mlx.depthwise import depthwise_conv
-    from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic
+    from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic_array
 
     valid = mx.zeros((1, 4, 4, 4), dtype=mx.float32)
     with pytest.raises(ValueError, match="Depthwise convolution"):
@@ -283,4 +308,44 @@ def test_depthwise_and_resize_reject_invalid_shapes_and_bounds() -> None:
     with pytest.raises(ValueError, match="positive output dimensions"):
         resize(mx.zeros((1, 0, 4, 3), dtype=mx.float32), (4, 4), ResizeMode.BILINEAR)
     with pytest.raises(ValueError, match="positive size"):
-        resize_uint8_bicubic(np.zeros((1, 0, 4, 3), dtype=np.uint8), (4, 4))
+        resize_uint8_bicubic_array(mx.zeros((1, 0, 4, 3), dtype=mx.uint8), (4, 4))
+
+
+def test_large_antialiased_masks_match_torch() -> None:
+    """Check the final partial block as well as the complete blocks of mask logits."""
+    pytest.importorskip("torch")
+    from biomedparse_mlx.mlx_types import from_numpy as mlx_from_numpy
+    from biomedparse_mlx.resize import ResizeMode, resize
+
+    values = np.random.default_rng(17).standard_normal((4, 128, 128, 1), dtype=np.float32)
+    size = (931, 913)
+    reference = interpolate(
+        from_numpy(values.transpose(0, 3, 1, 2)), size=size, mode="bicubic",
+        align_corners=False, antialias=True,
+    )
+    actual = resize(mlx_from_numpy(values), size, ResizeMode.BICUBIC, antialias=True)
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32),
+        numpy_float(reference).transpose(0, 2, 3, 1),
+        atol=5e-6,
+        rtol=5e-5,
+    )
+
+
+def test_tokenizer_warns_when_prompt_overflows(tiny_config: ModelConfig, tmp_path: Path) -> None:
+    from tokenizers import Tokenizer, models
+
+    from biomedparse_mlx.ontology import Prompt
+    from biomedparse_mlx.text import tokenize
+
+    vocab = {f"t{i}": i for i in range(tiny_config.text_vocabulary - 1)}
+    vocab["<|endoftext|>"] = tiny_config.text_vocabulary - 1
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<|endoftext|>"))
+    tokenizer.add_tokens(["t1"])
+    path = tmp_path / "tokenizer.json"
+    tokenizer.save(str(path))
+    prompt = Prompt(1, "t1" * (tiny_config.text_context + 1))
+    with pytest.warns(UserWarning, match="truncated"):
+        ids, lengths = tokenize((prompt,), path, tiny_config)
+    assert lengths == (tiny_config.text_context,)
+    np.testing.assert_array_equal(np.asarray(ids, dtype=np.int32), 1)

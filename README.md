@@ -7,7 +7,7 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 [![PyPI](https://img.shields.io/pypi/v/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/biomedparse-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.5.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/biomedparse-v2-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -30,13 +30,14 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "biomedparse-mlx>=0.4.1"
+uv pip install "biomedparse-mlx>=0.5.0"
 ```
-
-`run` takes a `precision` argument, and `run.json` records the `slice_axis` of 3D inputs.
 
 ## Run
 
@@ -54,8 +55,9 @@ result = run(
 print(result["outputs"]["mask"])
 ```
 
-Weights download from `MedMLX/biomedparse-v2-mlx` on first use; `medmlx setup biomedparse-v2`
-downloads them ahead of time. To use your own copy, pass a folder containing
+Weights download from `MedMLX/biomedparse-v2-mlx` on first use; `medmlx setup biomedparse-v2`,
+from the [MedMLX](https://github.com/MedMLX/biomedparse-mlx#use-with-medmlx)
+install, downloads them ahead of time. To use your own copy, pass a folder containing
 `biomedparse-v2.safetensors` and `tokenizer.json` as `weights_path`.
 
 To segment several images with one loaded model, use `load_model`. It takes
@@ -79,14 +81,14 @@ with load_model() as model:
 
 | Argument | Meaning |
 | --- | --- |
-| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (PNG, JPEG, BMP, TIFF or DICOM) |
-| `prompt` | One text prompt or a list of them |
+| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (8-bit PNG, JPEG, BMP or TIFF, or a DICOM slice). Multi-frame and 16-bit image files are rejected, and EXIF orientation is applied |
+| `prompt` | One text prompt or a list. Prompts longer than 77 tokens, including the start and end tokens, are truncated with a warning |
 | `output_dir` | Directory for the outputs; created if missing |
 | `labels` | Distinct label per prompt, 1 to 65535; defaults to 1, 2, … in prompt order |
 | `modality`, `ct_site` | Required for raw NIfTI and DICOM: `"ct"` with a site (abdomen, lung, pelvis, liver, colon or pancreas), or `"other"` |
 | `weights_path` | Optional model folder |
 | `slice_batch_size`, `prompt_batch_size` | Slices per model call (default 2) and maximum prompts per decoder group (default all) |
-| `existence_threshold`, `seed` | Existence-probability cutoff (default 0.5) and attention-sampling seed (default 0) |
+| `existence_threshold`, `seed` | Existence-probability cutoff (default 0.5) and attention-sampling seed (0 to 2⁶⁴ − 1, default 0) |
 | `instance_segmentation` | Also split touching same-class structures into instances (volumes only) |
 | `precision` | `"source-fp32"` (default), `"tf32"` or `"fast-bf16"` execution tier |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |
@@ -109,7 +111,7 @@ with load_model() as model:
 
 | Topic | Behavior |
 | :--- | :--- |
-| Slicing axis | Upstream's shape rule picks it from the array shape alone: axis 0 when axes 1 and 2 differ by less than 50% of their mean, otherwise the shortest axis. A 512×512×N NIfTI with N of 308 or more is cut along axis 0, not axially. `slice_axis` in `run.json` names it, and `existence` indexes it |
+| Slicing axis | The model slices along the first axis when the last two sizes differ by less than half their mean, otherwise along the shortest axis. `slice_axis` in `run.json` names the input axis, and `existence` indexes it. NIfTI volumes are oriented to Z, Y, X first. NumPy arrays always keep their order |
 | Blank slices | A slice that is constant after the CT window, or has no positive intensities for another modality, becomes zeros. A volume or 2D image with no intensity range at all is rejected |
 | 2D images | The released checkpoint is trained for 3D modalities, so 2D accuracy is not established |
 | Reproducibility | Keep the seed, backend, prompt order, image shape and batch settings fixed. MLX and Torch use different random streams |
@@ -133,9 +135,12 @@ take `--overwrite` or `--no-overwrite`.
 - `biomedparse_mlx.pipeline.segment_volume` and `biomedparse_mlx.image2d.segment_image`
   run the same pipeline on preprocessed arrays; `segment_volume` also takes progress and
   cancellation callbacks.
-- For interactive prompt changes, `model.encode_images(images)` returns image features
-  that `model.decode_prompts(encoded, prompt_features, prompt_batch_size=2)` reuses
-  without recomputing the backbone. Features from another model instance are rejected.
+- For interactive prompt changes, use the network, not the `load_model` object:
+  `biomedparse_mlx.model.load_network(weights_file, model_config())`, with `model_config`
+  from `biomedparse_mlx.ontology`. `network.encode_images(images)` returns image features
+  that `network.decode_prompts(encoded, prompt_features, prompt_batch_size=2)` reuses
+  without recomputing the backbone; `biomedparse_mlx.text.encode_prompts` makes
+  `prompt_features`. Features from another network instance are rejected.
 - Prompt batching bounds prompt-specific decoder activations and random-sampling
   fields, not total memory. Image features are shared by all prompts.
 
@@ -143,11 +148,23 @@ take `--overwrite` or `--no-overwrite`.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `biomedparse-v2` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.18.0"
+medmlx doctor biomedparse-v2
 medmlx describe biomedparse-v2
+```
+
+Read the label map from the `segs` array in `outputs/cli-liver/segmentation.npz`.
+
+```sh
+medmlx run biomedparse-v2 image_path=scan.nii.gz modality=ct ct_site=abdomen \
+  'prompt=Visualization of the liver in abdominal CT imaging' 'labels:=[6]' \
+  output_dir=outputs/cli-liver
 ```
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/LICENSE). See [third-party notices](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. BiomedParse weights are CC-BY-NC-SA-4.0.
+[Apache-2.0](https://github.com/MedMLX/biomedparse-mlx/blob/v0.5.0/LICENSE). See [third-party notices](https://github.com/MedMLX/biomedparse-mlx/blob/v0.5.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. BiomedParse weights are CC-BY-NC-SA-4.0.

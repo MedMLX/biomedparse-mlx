@@ -15,6 +15,7 @@ from biomedparse_mlx.ontology import (
     Prompt,
     Segmentation,
     Volume,
+    is_seed,
     model_config,
     parse_precision,
 )
@@ -26,34 +27,22 @@ if TYPE_CHECKING:
     from biomedparse_mlx.model import BioMedParse
 
 
-def postprocess(
-    masks: mx.array,
-    existence: mx.array,
-    labels: tuple[int, ...],
-    threshold: float,
+def merge_masks(
+    masks: mx.array, scores: mx.array, labels: tuple[int, ...], threshold: float
 ) -> mx.array:
     """Batched slice NMS and background-aware merging, following upstream's threshold rules.
 
-    Mask logits have (prompts, batch, height, width) axes and existence logits
+    Mask logits have (prompts, batch, height, width) axes and existence probabilities
     have (prompts, batch) axes. Return uint16 labels shaped (batch, height,
     width), with zero for background and foreground IDs taken from ``labels``.
 
-    With one prompt, a slice keeps the mask when sigmoid(existence) is strictly
+    With one prompt, a slice keeps the mask when its score is strictly
     above ``threshold``. With several, prompts are visited in descending existence
     score; one is kept when its score is at least ``threshold``, its mask (sigmoid
     above 0.5) is non-empty, and its IoU with every previously kept prompt in that
     order is at most 0.5. Each pixel then takes the kept prompt with the highest mask
     probability, or background unless that probability exceeds 0.5.
     """
-    import mlx.core as mx
-
-    return _merge_masks(masks, mx.sigmoid(existence), labels, threshold)
-
-
-def _merge_masks(
-    masks: mx.array, scores: mx.array, labels: tuple[int, ...], threshold: float
-) -> mx.array:
-    """Share the existence probabilities between semantic masks, edges and export."""
     import mlx.core as mx
 
     probabilities = mx.sigmoid(masks)
@@ -99,7 +88,7 @@ def _resize_prompt_logits(raw: mx.array, batch: int, count: int, image_size: int
     """Reshape a flat ``(batch*count, h, w)`` prediction into ``(count, batch, size, size)``.
 
     The flat axis is image-major, prompt-minor. The result has the layout
-    ``postprocess`` expects, with bicubic antialiased resizing to the model's square
+    ``merge_masks`` expects, with bicubic antialiased resizing to the model's square
     size; shared by the mask and edge channels."""
     import mlx.core as mx
 
@@ -196,7 +185,7 @@ def segment_volume(
             time; output logits still scale with the total prompt count.
         existence_threshold: Cutoff in [0, 1] on a prompt's per-slice existence
             probability.
-        seed: Non-negative seed for MLX's global generator, which drives the
+        seed: Seed in [0, 2**64) for MLX's global generator, which drives the
             attention sampling; it does not align with Torch's generators.
         progress: Called as ``progress(slices_done, slices_total)`` after each batch.
         cancelled: Polled before each batch; returning True raises ``InterruptedError``.
@@ -216,7 +205,7 @@ def segment_volume(
     Each square-padded slice batch is bicubically resized to the model size as
     upstream's ``process_input`` does with ``F.interpolate``. A uint8 volume (the
     upstream NPZ format) takes Torch's uint8 kernel, which rounds and clamps to
-    0..255 after each axis (``resize_uint8_bicubic``). Any other dtype is resized
+    0..255 after each axis (``resize_uint8_bicubic_array``). Any other dtype is resized
     in float32 and cast to int32 and back, as upstream's ``.int()`` does; that
     resize can overshoot 0..255 and the cast does not clip it.
 
@@ -231,25 +220,19 @@ def segment_volume(
         type(prompt_batch_size) is not int or prompt_batch_size < 1
     ):
         raise ValueError("prompt_batch_size must be a positive integer or None")
-    if not 0 <= existence_threshold <= 1 or type(seed) is not int or seed < 0:
+    if not 0 <= existence_threshold <= 1 or not is_seed(seed):
         raise ValueError("Invalid existence threshold or random seed")
     if not prompts or len({p.label for p in prompts}) != len(prompts):
         raise ValueError("At least one prompt with distinct labels is required")
     parsed_precision = parse_precision(precision)
-    from medmlx_core.runtime import import_mlx
+    from medmlx_core.precision_tiers import prepare_runtime
 
     from biomedparse_mlx.mlx_types import evaluate, from_numpy
     from biomedparse_mlx.model import load_network, require_finite_prediction
-    from biomedparse_mlx.precision import (
-        check_matmul_precision,
-        request_precision,
-    )
     from biomedparse_mlx.resize import ResizeMode, resize, resize_uint8_bicubic_array
     from biomedparse_mlx.text import encode_prompts
 
-    request_precision(parsed_precision)
-    mx = import_mlx()
-    check_matmul_precision(parsed_precision)
+    mx = prepare_runtime(parsed_precision)
     config = model_config() if config is None else config
     if instance_segmentation and config.edge_queries < 1:
         raise ValueError("instance_segmentation requires a model with edge_queries >= 1")
@@ -288,14 +271,14 @@ def segment_volume(
         logits = _resize_prompt_logits(prediction.mask_logits, batch, count, config.image_size)
         existence = mx.reshape(prediction.existence_logits, (batch, count)).T
         probabilities = mx.sigmoid(existence)
-        merged = _merge_masks(logits, probabilities, label_ids, existence_threshold)
+        merged = merge_masks(logits, probabilities, label_ids, existence_threshold)
         if edges is None:
             evaluate(merged, probabilities)
         else:
             edge_logits = _resize_prompt_logits(
                 prediction.edge_logits, batch, count, config.image_size
             )
-            merged_edges = _merge_masks(edge_logits, probabilities, label_ids, existence_threshold)
+            merged_edges = merge_masks(edge_logits, probabilities, label_ids, existence_threshold)
             evaluate(merged, probabilities, merged_edges)
             edges[start:stop] = np.asarray(merged_edges)
         labels[start:stop] = np.asarray(merged)
