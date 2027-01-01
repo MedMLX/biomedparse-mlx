@@ -7,7 +7,7 @@ Segment 3D medical images with text prompts using Microsoft BiomedParse v2.
 [![PyPI](https://img.shields.io/pypi/v/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/biomedparse-mlx)](https://pypi.org/project/biomedparse-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/biomedparse-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/biomedparse-mlx/blob/v0.5.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/biomedparse-v2-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -36,7 +36,7 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "biomedparse-mlx>=0.4.1"
+uv pip install "biomedparse-mlx>=0.5.0"
 ```
 
 ## Run
@@ -81,8 +81,8 @@ with load_model() as model:
 
 | Argument | Meaning |
 | --- | --- |
-| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (8-bit PNG, JPEG, BMP or TIFF, or a DICOM slice). The unreleased development version also rejects multi-frame and 16-bit files and applies EXIF orientation. 0.4.1 reads the first frame, ignores EXIF and requires DICOM rescale tags |
-| `prompt` | One text prompt or a list. Prompts longer than 77 tokens, including the start and end tokens, are truncated; the unreleased development version also warns |
+| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (8-bit PNG, JPEG, BMP or TIFF, or a DICOM slice). Multi-frame and 16-bit image files are rejected, and EXIF orientation is applied |
+| `prompt` | One text prompt or a list. Prompts longer than 77 tokens, including the start and end tokens, are truncated with a warning |
 | `output_dir` | Directory for the outputs; created if missing |
 | `labels` | Distinct label per prompt, 1 to 65535; defaults to 1, 2, … in prompt order |
 | `modality`, `ct_site` | Required for raw NIfTI and DICOM: `"ct"` with a site (abdomen, lung, pelvis, liver, colon or pancreas), or `"other"` |
@@ -111,7 +111,7 @@ with load_model() as model:
 
 | Topic | Behavior |
 | :--- | :--- |
-| Slicing axis | The model slices along the first axis when the last two sizes differ by less than half their mean, otherwise along the shortest axis. `slice_axis` in `run.json` names the input axis, and `existence` indexes it. The unreleased development version orients NIfTI volumes to Z, Y, X first; 0.4.1 keeps the file's axis order, so a 512×512×N volume with N of 308 or more is not cut axially. NumPy arrays always keep their order |
+| Slicing axis | The model slices along the first axis when the last two sizes differ by less than half their mean, otherwise along the shortest axis. `slice_axis` in `run.json` names the input axis, and `existence` indexes it. NIfTI volumes are oriented to Z, Y, X first. NumPy arrays always keep their order |
 | Blank slices | A slice that is constant after the CT window, or has no positive intensities for another modality, becomes zeros. A volume or 2D image with no intensity range at all is rejected |
 | 2D images | The released checkpoint is trained for 3D modalities, so 2D accuracy is not established |
 | Reproducibility | Keep the seed, backend, prompt order, image shape and batch settings fixed. MLX and Torch use different random streams |
@@ -152,7 +152,7 @@ For the CLI and MCP server, install the `segment` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.18.0"
 medmlx doctor biomedparse-v2
 medmlx describe biomedparse-v2
 ```
@@ -167,4 +167,4 @@ medmlx run biomedparse-v2 image_path=scan.nii.gz modality=ct ct_site=abdomen \
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/LICENSE). See [third-party notices](https://github.com/MedMLX/biomedparse-mlx/blob/v0.4.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. BiomedParse weights are CC-BY-NC-SA-4.0.
+[Apache-2.0](https://github.com/MedMLX/biomedparse-mlx/blob/v0.5.0/LICENSE). See [third-party notices](https://github.com/MedMLX/biomedparse-mlx/blob/v0.5.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms. BiomedParse weights are CC-BY-NC-SA-4.0.
