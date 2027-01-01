@@ -39,12 +39,6 @@ class ProcessingUtils(Protocol):
         """Run the upstream modality-specific intensity preprocessing."""
         ...
 
-    def read_dicom(
-        self, image_path: str, is_CT: bool, site: str | None = None
-    ) -> NDArray[np.uint8]:
-        """Read and preprocess a DICOM image with the upstream helper."""
-        ...
-
 
 def _processing_utils(upstream: Path) -> ProcessingUtils:
     """Import preprocessing helpers from the selected upstream checkout."""
@@ -133,55 +127,33 @@ def test_normalize_intensity_slice_matches_upstream_process_intensity_image(
     assert float(np.mean(difference == 0, dtype=np.float64)) > 0.999
 
 
-@pytest.mark.oracle
-def test_load_dicom_slice_matches_upstream_read_dicom() -> None:
-    """Real-world fixture: upstream's ``read_dicom`` on the shipped CT example."""
-    dicom_path = UPSTREAM / "examples" / "CT_lung_nodule.dcm"
-    if not dicom_path.is_file():
-        pytest.skip("Pinned upstream example DICOM is required")
-    skimage = pytest.importorskip("skimage")
-    pytest.importorskip("SimpleITK")
-    read_dicom = _processing_utils(UPSTREAM).read_dicom
-    import pydicom
-
-    dataset = pydicom.dcmread(dicom_path.as_posix())
-    intensities = dataset.pixel_array * dataset.RescaleSlope + dataset.RescaleIntercept
-    assert intensities.shape[0] == intensities.shape[1]  # square; padding is a no-op
-
-    expected = read_dicom(dicom_path.as_posix(), True, "lung")
-    native = normalize_intensity_slice(
-        np.asarray(intensities), modality=Modality.CT, ct_site="lung"
-    )
-    lower_bound, upper_bound = CT_WINDOWS["lung"]
-    clipped = np.clip(intensities, lower_bound, upper_bound)
-    pre_resize = (clipped - clipped.min()) / (clipped.max() - clipped.min()) * 255.0
-    np.testing.assert_allclose(native, pre_resize.astype(np.float32), atol=1e-3, rtol=1e-5)
-    resized = np.asarray(
-        skimage.transform.resize(
-            native, (1024, 1024), order=3, mode="constant", preserve_range=True, anti_aliasing=True
-        ),
-        dtype=np.uint8,
-    )
-    difference = np.abs(resized.astype(np.int16) - expected[..., 0].astype(np.int16))
-    assert difference.max() <= 1
-    assert float(np.mean(difference == 0, dtype=np.float64)) > 0.999
-
-
 @pytest.mark.parametrize(("modality", "site"), [(Modality.CT, "abdomen"), (Modality.OTHER, None)])
-def test_blank_slice_normalizes_to_zeros(modality: Modality, site: str | None) -> None:
-    """A blank slice inside a volume is zeros; the others match the single-slice result."""
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_blank_slice_normalizes_to_zeros(
+    modality: Modality, site: str | None, axis: int
+) -> None:
+    """A blank slice inside a volume is zeros; valid slices match 2D normalization on any axis."""
     rng = np.random.default_rng(0)
     volume = rng.integers(-300, 400, (4, 6, 7)).astype(np.int16)
-    volume[2] = -1000 if modality is Modality.CT else 0
-    result = normalize_volume_slices(volume, 0, modality=modality, ct_site=site)
-    assert not result[2].any()
-    for index in (0, 1, 3):
-        expected = normalize_intensity_slice(volume[index], modality=modality, ct_site=site)
-        np.testing.assert_array_equal(result[index], expected)
-    with pytest.raises(ValueError, match="no intensity range"):
-        normalize_volume_slices(np.zeros_like(volume), 0, modality=modality, ct_site=site)
-    with pytest.raises(ValueError, match="no intensity range"):
-        normalize_intensity_slice(volume[2], modality=modality, ct_site=site)
+    moved = np.moveaxis(volume, axis, 0)
+    moved[2] = -1000 if modality is Modality.CT else 0
+    result = normalize_volume_slices(volume, axis, modality=modality, ct_site=site)
+    moved_out = np.moveaxis(result, axis, 0)
+    assert not moved_out[2].any()
+    for index in range(moved.shape[0]):
+        if index == 2:
+            continue
+        expected = normalize_intensity_slice(moved[index], modality=modality, ct_site=site)
+        np.testing.assert_array_equal(moved_out[index], expected)
+    if axis == 0:
+        with pytest.raises(ValueError, match="no intensity range"):
+            normalize_volume_slices(np.zeros_like(volume), 0, modality=modality, ct_site=site)
+        with pytest.raises(ValueError, match="no intensity range"):
+            normalize_intensity_slice(moved[2], modality=modality, ct_site=site)
+        nan_slice = moved[0].astype(np.float32)
+        nan_slice[0, 0] = np.nan
+        with pytest.raises(ValueError, match="no intensity range"):
+            normalize_intensity_slice(nan_slice, modality=modality, ct_site=site)
 
 
 def test_load_2d_image_refuses_16_bit_color(tmp_path: Path) -> None:

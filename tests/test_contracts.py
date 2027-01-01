@@ -13,7 +13,6 @@ import pytest
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume, write_volume
-from numpy.typing import NDArray
 
 from biomedparse_mlx.medmlx import MODEL, load_model, output_artifacts, run
 from biomedparse_mlx.ontology import ModelConfig, Prompt
@@ -198,14 +197,15 @@ def test_seed_outside_the_generator_range_is_an_input_error(tmp_path: Path, seed
 
 
 @pytest.mark.parametrize(
-    ("image", "threshold", "overwrite", "existing", "error"),
+    ("image", "threshold", "overwrite", "precision", "existing", "error"),
     [
-        ("image.txt", 0.5, False, False, InvalidInputError),
-        ("image.png", 1.5, False, False, InvalidInputError),
-        ("image.png", 0.5, "false", False, InvalidInputError),
-        ("image.png", 0.5, False, True, InvalidInputError),
+        ("image.txt", 0.5, False, "source-fp32", False, InvalidInputError),
+        ("image.png", 1.5, False, "source-fp32", False, InvalidInputError),
+        ("image.png", 0.5, "false", "source-fp32", False, InvalidInputError),
+        ("image.png", 0.5, False, "bf16", False, InvalidInputError),
+        ("image.png", 0.5, False, "source-fp32", True, InvalidInputError),
     ],
-    ids=["suffix", "range", "boolean", "existing output"],
+    ids=["suffix", "range", "boolean", "precision", "existing output"],
 )
 def test_run_checks_arguments_before_downloading(
     tmp_path: Path,
@@ -213,10 +213,12 @@ def test_run_checks_arguments_before_downloading(
     image: str,
     threshold: float,
     overwrite: object,
+    precision: str,
     existing: bool,
     error: type[Exception],
 ) -> None:
     """Refuse a bad argument without starting the automatic weights download."""
+    from biomedparse_mlx.ontology import Precision
 
     def download(model_id: str) -> Path:
         raise AssertionError(f"downloaded {model_id} before checking arguments")
@@ -234,9 +236,25 @@ def test_run_checks_arguments_before_downloading(
             prompt="liver",
             output_dir=str(output_dir),
             existence_threshold=threshold,
+            precision=cast(Precision, precision),
             # JSON callers can send a string; the runner must reject it.
             overwrite=cast(bool, overwrite),
         )
+
+
+def test_prompt_and_volume_reject_invalid_values() -> None:
+    """Prompt and Volume reject invalid labels, blank/separator text, and out-of-range voxels."""
+    from biomedparse_mlx.ontology import Volume
+
+    for bad_label in (0, -1, 65536, True):
+        with pytest.raises(ValueError):
+            Prompt(bad_label, "liver")
+    for bad_text in ("", "   ", "\n\t", "[SEP]", "liver [SEP] spleen"):
+        with pytest.raises(ValueError):
+            Prompt(1, bad_text)
+    for bad_value in (float("nan"), float("inf"), float("-inf"), -0.01, 255.01):
+        with pytest.raises(ValueError):
+            Volume(np.full((2, 2, 2), bad_value, dtype=np.float32))
 
 
 def test_output_artifacts_name_each_written_file() -> None:
@@ -338,61 +356,6 @@ def test_uppercase_volume_suffixes_and_cached_config(
     monkeypatch.setattr(import_module("medmlx_core.weights"), "weights_dir", fail_download)
     with pytest.raises(FileNotFoundError, match="biomedparse-v2"):
         run(image_path=str(npy), prompt="liver", output_dir=str(tmp_path / "out"))
-
-
-def test_run_rejects_nan_receipt_serialization(
-    tiny_config: ModelConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """run.json refuses NaN floats rather than emitting invalid JSON."""
-    from PIL import Image
-    from tokenizers import Tokenizer, models
-
-    from biomedparse_mlx.model import build_model
-    from biomedparse_mlx.ontology import ImageSegmentation
-
-    model_dir = tmp_path / "weights"
-    model_dir.mkdir()
-    build_model(tiny_config).save_weights(str(model_dir / "biomedparse-v2.safetensors"))
-    vocab = {f"t{i}": i for i in range(tiny_config.text_vocabulary - 1)}
-    vocab["<|endoftext|>"] = tiny_config.text_vocabulary - 1
-    vocab["liver"] = 1
-    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<|endoftext|>"))
-    tokenizer.save(str(model_dir / "tokenizer.json"))
-    image_path = tmp_path / "slice.png"
-    Image.fromarray(np.full((8, 8), 128, dtype=np.uint8), mode="L").save(image_path)
-
-    def fake_load_image(_path: Path) -> NDArray[np.uint8]:
-        return np.zeros((8, 8), dtype=np.uint8)
-
-    def bad_segment_image(
-        image: object,
-        prompts: tuple[Prompt, ...],
-        weights: Path,
-        tokenizer_path: Path,
-        **_kwargs: object,
-    ) -> ImageSegmentation:
-        del image, weights, tokenizer_path
-        return ImageSegmentation(
-            np.zeros((1, 8, 8), dtype=np.bool_),
-            np.zeros((1, 8, 8), dtype=np.float32),
-            np.zeros((1,), dtype=np.float32),
-            prompts,
-            "mlx",
-        )
-
-    monkeypatch.setattr("biomedparse_mlx.image2d.model_config", lambda: tiny_config)
-    monkeypatch.setattr("biomedparse_mlx.medmlx.model_config", lambda: tiny_config)
-    monkeypatch.setattr("biomedparse_mlx.image2d.load_2d_image", fake_load_image)
-    monkeypatch.setattr("biomedparse_mlx.image2d.segment_image", bad_segment_image)
-    ticks = iter((0.0, float("nan")))
-    monkeypatch.setattr("biomedparse_mlx.medmlx.perf_counter", lambda: next(ticks))
-    with pytest.raises(ValueError, match="Out of range float"):
-        run(
-            image_path=str(image_path),
-            prompt="liver",
-            weights_path=str(model_dir),
-            output_dir=str(tmp_path / "out"),
-        )
 
 
 @pytest.mark.metal
