@@ -21,6 +21,8 @@ from biomedparse_mlx.ontology import (
     Precision,
     Prompt,
     RunReceipt,
+    Volume,
+    is_seed,
     model_config,
     parse_precision,
 )
@@ -265,6 +267,42 @@ def _build_prompts(prompt: str | list[str], labels: list[int] | None) -> tuple[P
     return prompts
 
 
+def _read_image(
+    source: Path, windowing: tuple[Modality, str | None] | None
+) -> NDArray[np.uint8]:
+    """Decode a 2D image, or window a DICOM slice, reporting an unreadable file as input."""
+    from medmlx_core.errors import InvalidInputError
+
+    from biomedparse_mlx.image2d import load_2d_image, load_dicom_slice
+
+    try:
+        if windowing is None:
+            return load_2d_image(source)
+        return load_dicom_slice(source, modality=windowing[0], ct_site=windowing[1])
+    except InvalidInputError:
+        raise
+    except (OSError, ValueError) as error:
+        raise InvalidInputError(f"image_path cannot be read: {error}") from error
+
+
+def _read_volume(
+    source: Path, windowing: tuple[Modality, str | None] | None
+) -> tuple[Volume, NDArray[np.float64] | None]:
+    """Load an array volume, or window a NIfTI volume and return its affine too."""
+    from medmlx_core.errors import InvalidInputError
+
+    from biomedparse_mlx.volume import load_nifti_volume, load_volume
+
+    try:
+        if windowing is None:
+            return load_volume(source), None
+        return load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
+    except InvalidInputError:
+        raise
+    except (OSError, ValueError) as error:
+        raise InvalidInputError(f"image_path cannot be read: {error}") from error
+
+
 def _run_2d(
     source: Path,
     prompts: tuple[Prompt, ...],
@@ -283,14 +321,10 @@ def _run_2d(
     """Execute the 2D image/DICOM inference branch and prepare outputs."""
     import numpy as np
 
-    from biomedparse_mlx.image2d import load_2d_image, load_dicom_slice, segment_image
+    from biomedparse_mlx.image2d import segment_image
 
-    if windowing is not None:
-        image = load_dicom_slice(source, modality=windowing[0], ct_site=windowing[1])
-    else:
-        image = load_2d_image(source)
     image_result = segment_image(
-        image,
+        _read_image(source, windowing),
         prompts,
         weights,
         tokenizer,
@@ -345,17 +379,9 @@ def _run_3d(
     from medmlx_core.volumes import write_volume
 
     from biomedparse_mlx.pipeline import segment_volume
-    from biomedparse_mlx.volume import (
-        load_nifti_volume,
-        load_volume,
-        restore_nifti_result,
-        volume_geometry,
-    )
+    from biomedparse_mlx.volume import restore_nifti_result, volume_geometry
 
-    if windowing is not None:
-        volume, affine = load_nifti_volume(source, modality=windowing[0], ct_site=windowing[1])
-    else:
-        volume, affine = load_volume(source), None
+    volume, affine = _read_volume(source, windowing)
     result = segment_volume(
         volume,
         prompts,
@@ -453,7 +479,7 @@ def run(
             output.
         existence_threshold: Cutoff in [0, 1] on the per-slice (or per-image)
             existence probability of a prompt.
-        seed: Non-negative seed for MLX's generator, which drives the attention
+        seed: Seed in [0, 2**64) for MLX's generator, which drives the attention
             sampling; the same seed reproduces a run only on the same backend,
             prompt order, input shape and batch settings. Grouped and ungrouped
             decoding can differ numerically even when random draws are preserved.
@@ -492,7 +518,7 @@ def run(
     changes after that check.
 
     Raises:
-        InvalidInputError: ``image_path`` is missing, an output exists without
+        InvalidInputError: ``image_path`` is missing or unreadable, an output exists without
             ``overwrite`` or aliases an input or another output, the input suffix or
             modality/ct_site/instance options do not fit, or an argument is invalid.
         AssetNotReadyError: The model folder is missing or lacks a file.
@@ -522,14 +548,14 @@ def run(
     )
     if weights_path is None:
         from medmlx_core.runtime import import_mlx
-        from medmlx_core.volumes import read_volume
         from medmlx_core.weights import cached_weights
 
         from biomedparse_mlx.precision import request_precision
 
         # Only decode twice when a first-time download is at stake.
-        if case.is_nifti and cached_weights(model_config().id) is None:
-            read_volume(case.source, role="image_path", dtype=None)
+        if cached_weights(model_config().id) is None:
+            read = _read_image if case.is_2d else _read_volume
+            read(case.source, case.windowing)
         request_precision(parsed_precision)
         import_mlx()
     weights, tokenizer = assets or _assets(None)
@@ -695,8 +721,8 @@ def _check_options(
         raise InvalidInputError("prompt_batch_size must be a positive integer or null")
     if type(slice_batch_size) is not int or slice_batch_size < 1:
         raise InvalidInputError("slice_batch_size must be a positive integer")
-    if type(seed) is not int or seed < 0:
-        raise InvalidInputError("seed must be a non-negative integer")
+    if not is_seed(seed):
+        raise InvalidInputError("seed must be an integer in [0, 2**64)")
     if type(existence_threshold) not in (int, float) or not 0 <= existence_threshold <= 1:
         raise InvalidInputError("existence_threshold must be a number in [0, 1]")
     return _build_prompts(prompt, labels)

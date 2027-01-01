@@ -15,6 +15,7 @@ from biomedparse_mlx.ontology import (
     Prompt,
     Segmentation,
     Volume,
+    is_seed,
     model_config,
     parse_precision,
 )
@@ -184,7 +185,7 @@ def segment_volume(
             time; output logits still scale with the total prompt count.
         existence_threshold: Cutoff in [0, 1] on a prompt's per-slice existence
             probability.
-        seed: Non-negative seed for MLX's global generator, which drives the
+        seed: Seed in [0, 2**64) for MLX's global generator, which drives the
             attention sampling; it does not align with Torch's generators.
         progress: Called as ``progress(slices_done, slices_total)`` after each batch.
         cancelled: Polled before each batch; returning True raises ``InterruptedError``.
@@ -219,7 +220,7 @@ def segment_volume(
         type(prompt_batch_size) is not int or prompt_batch_size < 1
     ):
         raise ValueError("prompt_batch_size must be a positive integer or None")
-    if not 0 <= existence_threshold <= 1 or type(seed) is not int or seed < 0:
+    if not 0 <= existence_threshold <= 1 or not is_seed(seed):
         raise ValueError("Invalid existence threshold or random seed")
     if not prompts or len({p.label for p in prompts}) != len(prompts):
         raise ValueError("At least one prompt with distinct labels is required")

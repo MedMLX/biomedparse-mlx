@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import zlib
 from pathlib import Path
+from zipfile import BadZipFile, is_zipfile
 
 import numpy as np
 from numpy.typing import NDArray
@@ -20,20 +22,25 @@ def load_volume(path: Path) -> Volume:
 
     Raises:
         FileNotFoundError: ``path`` is not a file.
-        ValueError: Wrong suffix, no ``imgs`` array, or the data fails ``Volume``
-            validation (3D, finite, 0..255).
+        ValueError: Wrong suffix, an unreadable file, no ``imgs`` array, or the data
+            fails ``Volume`` validation (3D, finite, 0..255).
     """
     if not path.is_file():
         raise FileNotFoundError(f"Input volume not found: {path}")
     suffix = path.suffix.lower()
-    if suffix == ".npy":
-        return Volume(np.load(path, mmap_mode="r", allow_pickle=False))
-    if suffix == ".npz":
-        with np.load(path, allow_pickle=False) as archive:
-            # Read only numeric imgs; upstream's pickled text_prompts are not loaded.
-            if "imgs" not in archive:
-                raise ValueError("Upstream NPZ volume must contain the numeric 'imgs' array")
-            return Volume(archive["imgs"])
+    try:
+        if suffix == ".npy":
+            return Volume(np.load(path, mmap_mode="r", allow_pickle=False))
+        if suffix == ".npz":
+            if not is_zipfile(path):
+                raise ValueError(f"Not an NPZ archive: {path}")
+            with np.load(path, allow_pickle=False) as archive:
+                # Read only numeric imgs; upstream's pickled text_prompts are not loaded.
+                if "imgs" not in archive:
+                    raise ValueError("Upstream NPZ volume must contain the numeric 'imgs' array")
+                return Volume(archive["imgs"])
+    except (BadZipFile, EOFError, zlib.error) as error:
+        raise ValueError(f"Cannot read volume {path}: {error}") from error
     raise ValueError("Input must be .npy or upstream .npz with numeric imgs")
 
 

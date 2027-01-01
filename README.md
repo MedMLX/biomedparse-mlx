@@ -39,8 +39,6 @@ source .venv/bin/activate
 uv pip install "biomedparse-mlx>=0.4.1"
 ```
 
-`run` takes a `precision` argument, and `run.json` records the `slice_axis` of 3D inputs.
-
 ## Run
 
 ```python
@@ -57,8 +55,9 @@ result = run(
 print(result["outputs"]["mask"])
 ```
 
-Weights download from `MedMLX/biomedparse-v2-mlx` on first use; `medmlx setup biomedparse-v2`
-downloads them ahead of time. To use your own copy, pass a folder containing
+Weights download from `MedMLX/biomedparse-v2-mlx` on first use; `medmlx setup biomedparse-v2`,
+from the [MedMLX](https://github.com/MedMLX/biomedparse-mlx#use-with-medmlx)
+install, downloads them ahead of time. To use your own copy, pass a folder containing
 `biomedparse-v2.safetensors` and `tokenizer.json` as `weights_path`.
 
 To segment several images with one loaded model, use `load_model`. It takes
@@ -82,14 +81,14 @@ with load_model() as model:
 
 | Argument | Meaning |
 | --- | --- |
-| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (single-frame 8-bit PNG, JPEG, BMP or TIFF in EXIF display orientation, or a DICOM slice) |
-| `prompt` | One text prompt or a list. BioMedParse warns and truncates prompts longer than 77 tokens, including the start and end tokens |
+| `image_path` | A volume (`.npy`, upstream `.npz` with `imgs`, `.nii` or `.nii.gz`) or a 2D image (8-bit PNG, JPEG, BMP or TIFF, or a DICOM slice). The unreleased development version also rejects multi-frame and 16-bit files and applies EXIF orientation. 0.4.1 reads the first frame, ignores EXIF and requires DICOM rescale tags |
+| `prompt` | One text prompt or a list. Prompts longer than 77 tokens, including the start and end tokens, are truncated; the unreleased development version also warns |
 | `output_dir` | Directory for the outputs; created if missing |
 | `labels` | Distinct label per prompt, 1 to 65535; defaults to 1, 2, … in prompt order |
 | `modality`, `ct_site` | Required for raw NIfTI and DICOM: `"ct"` with a site (abdomen, lung, pelvis, liver, colon or pancreas), or `"other"` |
 | `weights_path` | Optional model folder |
 | `slice_batch_size`, `prompt_batch_size` | Slices per model call (default 2) and maximum prompts per decoder group (default all) |
-| `existence_threshold`, `seed` | Existence-probability cutoff (default 0.5) and attention-sampling seed (default 0) |
+| `existence_threshold`, `seed` | Existence-probability cutoff (default 0.5) and attention-sampling seed (0 to 2⁶⁴ − 1, default 0) |
 | `instance_segmentation` | Also split touching same-class structures into instances (volumes only) |
 | `precision` | `"source-fp32"` (default), `"tf32"` or `"fast-bf16"` execution tier |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |
@@ -112,7 +111,7 @@ with load_model() as model:
 
 | Topic | Behavior |
 | :--- | :--- |
-| Slicing axis | NIfTI volumes are oriented to Z, Y, X before windowing. NumPy arrays keep their supplied order. The model slices along the first axis when the last two sizes differ by less than half their mean, otherwise along the shortest axis. `slice_axis` and `existence` follow the original input grid |
+| Slicing axis | The model slices along the first axis when the last two sizes differ by less than half their mean, otherwise along the shortest axis. `slice_axis` in `run.json` names the input axis, and `existence` indexes it. The unreleased development version orients NIfTI volumes to Z, Y, X first; 0.4.1 keeps the file's axis order, so a 512×512×N volume with N of 308 or more is not cut axially. NumPy arrays always keep their order |
 | Blank slices | A slice that is constant after the CT window, or has no positive intensities for another modality, becomes zeros. A volume or 2D image with no intensity range at all is rejected |
 | 2D images | The released checkpoint is trained for 3D modalities, so 2D accuracy is not established |
 | Reproducibility | Keep the seed, backend, prompt order, image shape and batch settings fixed. MLX and Torch use different random streams |
@@ -136,9 +135,12 @@ take `--overwrite` or `--no-overwrite`.
 - `biomedparse_mlx.pipeline.segment_volume` and `biomedparse_mlx.image2d.segment_image`
   run the same pipeline on preprocessed arrays; `segment_volume` also takes progress and
   cancellation callbacks.
-- For interactive prompt changes, `model.encode_images(images)` returns image features
-  that `model.decode_prompts(encoded, prompt_features, prompt_batch_size=2)` reuses
-  without recomputing the backbone. Features from another model instance are rejected.
+- For interactive prompt changes, use the network, not the `load_model` object:
+  `biomedparse_mlx.model.load_network(weights_file, model_config())`, with `model_config`
+  from `biomedparse_mlx.ontology`. `network.encode_images(images)` returns image features
+  that `network.decode_prompts(encoded, prompt_features, prompt_batch_size=2)` reuses
+  without recomputing the backbone; `biomedparse_mlx.text.encode_prompts` makes
+  `prompt_features`. Features from another network instance are rejected.
 - Prompt batching bounds prompt-specific decoder activations and random-sampling
   fields, not total memory. Image features are shared by all prompts.
 

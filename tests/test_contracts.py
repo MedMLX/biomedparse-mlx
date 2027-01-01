@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import io
+from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
 from typing import cast
@@ -25,7 +26,10 @@ def test_describe_example_accepts_raw_ct(tmp_path: Path, monkeypatch: pytest.Mon
     assert example is not None
     monkeypatch.chdir(tmp_path)
     write_volume(
-        Path(str(example["image_path"])), np.ones((2, 3, 4)), np.eye(4), dtype=np.float32
+        Path(str(example["image_path"])),
+        np.arange(24).reshape(2, 3, 4),
+        np.eye(4),
+        dtype=np.float32,
     )
 
     def download(model_id: str) -> Path:
@@ -62,6 +66,135 @@ def test_bad_nifti_fails_before_weights_download(
             ct_site="abdomen",
             output_dir=str(tmp_path / "out"),
         )
+
+
+def _dicom_bytes(
+    *, syntax: str = "1.2.840.10008.1.2.1", tags: Mapping[str, str | None] | None = None
+) -> bytes:
+    """Return a 2x2 CT slice as DICOM bytes, with ``tags`` set or (as None) left empty."""
+    from pydicom.dataset import Dataset, FileMetaDataset
+    from pydicom.encaps import encapsulate
+    from pydicom.uid import UID
+
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = UID("1.2.840.10008.5.1.4.1.1.2")
+    meta.MediaStorageSOPInstanceUID = UID("1.2.826.0.1.3680043.8.498.17")
+    meta.TransferSyntaxUID = UID(syntax)
+    dataset = Dataset()
+    dataset.file_meta = meta
+    dataset.SOPClassUID = meta.MediaStorageSOPClassUID
+    dataset.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+    dataset.Rows = dataset.Columns = 2
+    dataset.SamplesPerPixel = 1
+    dataset.PhotometricInterpretation = "MONOCHROME2"
+    dataset.BitsAllocated = dataset.BitsStored = 16
+    dataset.HighBit = 15
+    dataset.PixelRepresentation = 0
+    pixels = np.array([[0, 1], [2, 3]], dtype=np.uint16).tobytes()
+    if meta.TransferSyntaxUID.is_compressed:
+        dataset.add_new(0x7FE00010, "OB", encapsulate([pixels]))
+        dataset["PixelData"].is_undefined_length = True
+    else:
+        dataset.add_new(0x7FE00010, "OW", pixels)
+    for name, value in (tags or {}).items():
+        setattr(dataset, name, value)
+    stream = io.BytesIO()
+    dataset.save_as(stream, enforce_file_format=True)
+    return stream.getvalue()
+
+
+def _npz_bytes(*, flip: int | None = None, keep: float = 1.0) -> bytes:
+    """Return a compressed upstream volume, optionally with one flipped byte or cut short."""
+    stream = io.BytesIO()
+    values = np.random.default_rng(0).integers(0, 256, (4, 16, 16), dtype=np.uint8)
+    np.savez_compressed(stream, allow_pickle=False, imgs=values)
+    data = bytearray(stream.getvalue())
+    if flip is not None:
+        data[flip] ^= 0xFF
+    return bytes(data[: int(len(data) * keep)])
+
+
+def _npy_bytes() -> bytes:
+    """Return a readable volume in the plain ``.npy`` layout."""
+    stream = io.BytesIO()
+    np.save(stream, np.ones((2, 3, 4), dtype=np.uint8))
+    return stream.getvalue()
+
+
+def _png_bytes(size: int) -> bytes:
+    """Return a square grayscale PNG."""
+    from PIL import Image
+
+    stream = io.BytesIO()
+    Image.new("L", (size, size), 7).save(stream, "PNG")
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        pytest.param("image.png", lambda: b"not an image", id="png-text"),
+        pytest.param("image.png", lambda: _png_bytes(64), id="png-oversized"),
+        pytest.param("slice.dcm", lambda: b"not DICOM", id="dicom-text"),
+        # pydicom has no decoder for JPIP Referenced pixel data.
+        pytest.param(
+            "slice.dcm",
+            lambda: _dicom_bytes(syntax="1.2.840.10008.1.2.4.94"),
+            id="dicom-compression",
+        ),
+        pytest.param("volume.npy", lambda: b"", id="npy-empty"),
+        pytest.param("volume.npz", lambda: b"", id="npz-empty"),
+        pytest.param("volume.npz", _npy_bytes, id="npz-holds-npy"),
+        pytest.param("volume.npz", lambda: _npz_bytes(keep=0.5), id="npz-truncated"),
+        pytest.param("volume.npz", lambda: _npz_bytes(flip=60), id="npz-bad-stream"),
+        pytest.param("volume.npz", lambda: _npz_bytes(flip=200), id="npz-bad-values"),
+    ],
+)
+def test_unreadable_input_fails_before_weights_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, content: Callable[[], bytes]
+) -> None:
+    """Report undecodable images, slices and arrays as input errors, not after a download."""
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "empty"))
+    monkeypatch.setattr("PIL.Image.MAX_IMAGE_PIXELS", 1000)
+    path = tmp_path / name
+    path.write_bytes(content())
+
+    def download(model_id: str) -> Path:
+        raise AssertionError(f"downloaded {model_id} for an unreadable file")
+
+    monkeypatch.setattr(import_module("medmlx_core.weights"), "weights_dir", download)
+    is_dicom = name.endswith(".dcm")
+    with pytest.raises(InvalidInputError):
+        run(
+            image_path=path,
+            prompt="liver",
+            modality="ct" if is_dicom else None,
+            ct_site="abdomen" if is_dicom else None,
+            output_dir=tmp_path / "out",
+        )
+
+
+def test_dicom_empty_rescale_tags_mean_no_rescale(tmp_path: Path) -> None:
+    """Empty tags read like absent ones; one empty tag stays an error."""
+    from biomedparse_mlx.image2d import load_dicom_slice
+    from biomedparse_mlx.preprocessing import Modality
+
+    path = tmp_path / "slice.dcm"
+    path.write_bytes(_dicom_bytes())
+    expected = load_dicom_slice(path, modality=Modality.CT, ct_site="abdomen")
+    path.write_bytes(_dicom_bytes(tags={"RescaleSlope": None, "RescaleIntercept": None}))
+    actual = load_dicom_slice(path, modality=Modality.CT, ct_site="abdomen")
+    np.testing.assert_array_equal(actual, expected)
+    path.write_bytes(_dicom_bytes(tags={"RescaleSlope": "2", "RescaleIntercept": None}))
+    with pytest.raises(ValueError, match="both slope and intercept"):
+        load_dicom_slice(path, modality=Modality.CT, ct_site="abdomen")
+
+
+@pytest.mark.parametrize("seed", [-1, 2**64, True])
+def test_seed_outside_the_generator_range_is_an_input_error(tmp_path: Path, seed: int) -> None:
+    """MLX seeds are uint64; refuse others before reading the input or the weights."""
+    with pytest.raises(InvalidInputError, match="seed must be"):
+        run(image_path=tmp_path / "missing.png", prompt="liver", output_dir=tmp_path, seed=seed)
 
 
 @pytest.mark.parametrize(

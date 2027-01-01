@@ -79,6 +79,11 @@ def model_config() -> ModelConfig:
     return ModelConfig(**raw)
 
 
+def is_seed(value: object) -> bool:
+    """Return whether MLX's generator accepts ``value`` as a seed: an integer in [0, 2**64)."""
+    return type(value) is int and 0 <= value < 2**64
+
+
 @dataclass(frozen=True, slots=True)
 class Prompt:
     """One text prompt and the integer label it writes into the output volume.

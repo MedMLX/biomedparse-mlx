@@ -21,6 +21,7 @@ from biomedparse_mlx.ontology import (
     ModelConfig,
     Precision,
     Prompt,
+    is_seed,
     model_config,
     parse_precision,
 )
@@ -42,38 +43,43 @@ def load_2d_image(path: Path) -> NDArray[np.uint8]:
 
     Raises:
         FileNotFoundError: ``path`` is not a file.
-        ValueError: The image mode is not L, RGB, RGBA or P, or the file stores more
-            than 8 bits per channel.
+        ValueError: The image mode is not L, RGB, RGBA or P, the file stores more
+            than 8 bits per channel, or it exceeds Pillow's pixel limit.
     """
     from medmlx_core.images import exceeds_8_bits
     from PIL import Image, ImageOps
 
     if not path.is_file():
         raise FileNotFoundError(f"Input image not found: {path}")
-    with Image.open(path) as handle:
-        if getattr(handle, "n_frames", 1) > 1:
-            raise ValueError("Expected a single 2D image. Split multi-frame images first.")
-        if exceeds_8_bits(handle) or handle.mode not in ("L", "RGB", "RGBA", "P"):
-            raise ValueError("Preprocess medical intensities into an 8-bit L or RGB image first.")
-        converted = ImageOps.exif_transpose(handle)
-        if converted.mode not in ("L", "RGB"):
-            converted = converted.convert("RGB")
-        return np.asarray(converted, dtype=np.uint8)
+    try:
+        with Image.open(path) as handle:
+            if getattr(handle, "n_frames", 1) > 1:
+                raise ValueError("Expected a single 2D image. Split multi-frame images first.")
+            if exceeds_8_bits(handle) or handle.mode not in ("L", "RGB", "RGBA", "P"):
+                raise ValueError(
+                    "Preprocess medical intensities into an 8-bit L or RGB image first."
+                )
+            converted = ImageOps.exif_transpose(handle)
+            if converted.mode not in ("L", "RGB"):
+                converted = converted.convert("RGB")
+            return np.asarray(converted, dtype=np.uint8)
+    except Image.DecompressionBombError as error:
+        raise ValueError(f"Cannot read image {path}: {error}") from error
 
 
 def load_dicom_slice(path: Path, *, modality: Modality, ct_site: str | None) -> NDArray[np.uint8]:
     """Upstream's ``inference_utils/processing_utils.py`` ``read_dicom``, stopped at
     0..255 (no resize/channel-stack; this package's own 2D resize follows instead).
 
-    Pixels are rescaled when both rescale tags are present, windowed with
+    Pixels are rescaled when both rescale tags have a value, windowed with
     :func:`normalize_intensity_slice` and returned as a uint8 ``(H, W)`` array
     (fractions truncated).
 
     Raises:
         FileNotFoundError: ``path`` is not a file.
         ValueError: The file is not DICOM (no File Meta header or ``DICM``
-            prefix), rescale tags are incomplete, or the pixel
-            data is not a single 2D slice that windowing accepts.
+            prefix), rescale tags are incomplete, the pixel data cannot be
+            decoded, or it is not a single 2D slice that windowing accepts.
     """
     import pydicom
     from pydicom.errors import InvalidDicomError
@@ -86,12 +92,15 @@ def load_dicom_slice(path: Path, *, modality: Modality, ct_site: str | None) -> 
         raise ValueError(f"{path} is not a DICOM file: {error}") from error
     try:
         pixels = dataset.pixel_array
-    except AttributeError as error:
+    except (AttributeError, RuntimeError) as error:
+        # pydicom raises RuntimeError for a compression without an installed decoder.
         raise ValueError(f"Cannot decode DICOM pixels in {path}: {error}") from error
-    if hasattr(dataset, "RescaleSlope") != hasattr(dataset, "RescaleIntercept"):
+    slope = getattr(dataset, "RescaleSlope", None)
+    intercept = getattr(dataset, "RescaleIntercept", None)
+    if (slope is None) != (intercept is None):
         raise ValueError("DICOM rescale requires both slope and intercept")
-    intensities = pixels * getattr(dataset, "RescaleSlope", 1.0) + getattr(
-        dataset, "RescaleIntercept", 0.0
+    intensities = pixels * (1.0 if slope is None else slope) + (
+        0.0 if intercept is None else intercept
     )
     normalized = normalize_intensity_slice(
         np.asarray(intensities), modality=modality, ct_site=ct_site
@@ -164,7 +173,7 @@ def segment_image(
         ValueError: Invalid threshold, seed, prompt batch size, prompts, image
             shape, or model predictions.
     """
-    if not 0 <= existence_threshold <= 1 or type(seed) is not int or seed < 0:
+    if not 0 <= existence_threshold <= 1 or not is_seed(seed):
         raise ValueError("Invalid existence threshold or random seed")
     if prompt_batch_size is not None and (
         type(prompt_batch_size) is not int or prompt_batch_size < 1

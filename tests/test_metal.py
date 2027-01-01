@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -10,7 +12,7 @@ import numpy as np
 import pytest
 from medmlx_core.typing import MlxRuntime
 
-from biomedparse_mlx.ontology import ModelConfig
+from biomedparse_mlx.ontology import ModelConfig, Precision
 from tests.real_images import ct_crop, liver_labels, xray
 from tests.torch_types import from_numpy, interpolate, numpy_float
 
@@ -139,6 +141,27 @@ def test_large_depthwise_conv_matches_mlx_bits(
     np.testing.assert_array_equal(
         np.array(actual).view(np.uint32), np.array(expected).view(np.uint32)
     )
+
+
+@pytest.mark.parametrize("precision", ["source-fp32", "fast-bf16"])
+def test_network_is_freed_with_its_last_reference(
+    tiny_config: ModelConfig, precision: Precision
+) -> None:
+    """A dropped network returns its arrays at once, without a cyclic collection."""
+    import mlx.core as mx
+
+    from biomedparse_mlx.mlx_types import evaluate
+    from biomedparse_mlx.model import build_model
+
+    model = build_model(tiny_config, precision=precision)
+    evaluate(model.encode_images(mx.zeros((1, 32, 32, 3))).masks)
+    blocks = [weakref.ref(block) for stage in model.backbone.layers for block in stage.blocks]
+    gc.disable()
+    try:
+        del model
+        assert [block() for block in blocks] == [None] * len(blocks)
+    finally:
+        gc.enable()
 
 
 def test_prompt_groups_keep_outputs_and_random_stream(tiny_config: ModelConfig) -> None:
